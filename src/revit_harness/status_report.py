@@ -110,7 +110,9 @@ def page(result):
 
 def summary(name, row):
     if name == "built":
-        return one_line(f'{row["name"]} {row["ok"]}/{row["rows"]} present {row["present"]}', 120)
+        checks = ",".join(row.get("checks") or ()) or "none"
+        # The name is cut first, so the checks always stay.
+        return one_line(f'{one_line(row["name"], 60)} {row["ok"]}/{row["rows"]} present {row["present"]} checks {checks}', 120)
     if name == "journal":
         counts = row["counts"]
         return one_line(f'#{row["seq"]} +{counts["added"]} ~{counts["modified"]} -{counts["deleted"]} '

@@ -17,10 +17,10 @@ from revit_bridge.execution import document_info, snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
 
 from revit_harness import ablation
-from revit_harness import built, element_rows, evolution, lean, lean_spec, placement_offsets, ports, profiles, run_history, template_review, write_batch, written_code, written_elements
+from revit_harness import built, element_rows, evolution, lean, lean_spec, placement_offsets, ports, profiles, rules, run_history, template_review, write_batch, written_code, written_elements
 from revit_harness.approval import check_prompt_size
 from revit_harness.batch_results import batch_data
-from revit_harness.cards import CodeSpec, OpenViewSpec, positive_zeros, single_card, validate_pack_spec
+from revit_harness.cards import CodeSpec, OpenViewSpec, positive_zeros, single_card, unattended_code, validate_pack_spec
 from revit_harness.code_checks import CountedCode, changed_instead, failure_fingerprint
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, reserve_direct_run, retire_token
@@ -278,6 +278,7 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
                     _compare_project(spec, snapshot)
         work = written_code.generalization.get()
         limit = bool(work and work.host.chat_approval and isinstance(spec, CodeSpec) and not spec.elements
+                     and rules.refuses("use_rows", unattended_code.get())
                      and (spec.run_once or spec.replacement) and not work.host.asking.get().get("row_measurement")
                      and not ablation.skipped("no-tables", "transaction_table_limit"))
         if spec.expect or loops or limit:
@@ -877,7 +878,8 @@ class Harness:
                         remaining = len(group["rows"]) - sum(n for _, n in slices)
                         slices.append(({}, remaining))
                         incomplete = element_rows.judge(group["rows"], slices, group, clock() - started)
-                        audit = replace(audit, tables=(*audit.tables, built.table(incomplete, element_rows.fixed_checks(group))))
+                        audit = replace(audit, tables=(*audit.tables, built.table(
+                            incomplete, element_rows.fixed_checks(group, slices, incomplete["ok"]))))
                         audit.on_run(spec, who, part, audit, first, after, None)
                     return part, version
                 if not group["looped"]:
@@ -894,7 +896,8 @@ class Harness:
                 slices.append((part, size))
             outcome = element_rows.judge(group["rows"], slices, group, clock() - started)
             records.append((name, element_rows.row_records(group, outcome)))  # before table() takes categories
-            audit = replace(audit, tables=(*audit.tables, built.table(outcome, element_rows.fixed_checks(group))))
+            audit = replace(audit, tables=(*audit.tables, built.table(
+                outcome, element_rows.fixed_checks(group, slices, outcome["ok"]))))
             try:
                 document = report_identity(first, work.state if work else None)
                 published = None

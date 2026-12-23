@@ -151,8 +151,15 @@ class Record:
         if item.get("table") and any(item[k] is False for k in built.CHECKS):
             self.failed.update(counts or [category])
 
+    def targets(self, repairs=()):
+        """The plan. Without one, the stages that this document's writes and observations show, and closing."""
+        if self.plan is not None:
+            return self.plan
+        seen = {cat for cat, count in self.counts.items() if count > 0}.union(self.failed, repairs)
+        return [Target(stage=name) for name, stage in MAP.items() if name == "closing" or seen.intersection(stage.categories)]
+
     def view(self, catalogue, repairs=(), winners=None):
-        targets = self.plan if self.plan is not None else [Target(stage=k) for k in MAP]
+        targets = self.targets(repairs)
         done, opened = [], []
         category = None
         for name, stage in MAP.items():

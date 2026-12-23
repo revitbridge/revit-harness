@@ -78,6 +78,22 @@
   (`review_state: "not_reviewed"`). Careful code, `replaces`, batches, `derived` values and code already
   rejected are still reviewed first. `--review-first` turns this off.
 - `scripts/check_run_first_rows.py` checks this against real Revit with a stub monitor.
+- Each row of `harness_status.built` has the new field `checks`: the row checks that ran on every successful row
+  under that tool's name, from `created`, `verify`, `offsets` and `sill`. `offsets` and `sill` count only when a value
+  was compared, so not for a wall without a top level. It is empty for tools used in single calls and for functions
+  that do not return their element. In ask mode a probe of such unchecked elements, or of those only checked as
+  `created`, now runs instead of being answered with `in_summary` or `already_verified`. The closing rule now asks for one targeted read-back of tools whose `checks` are
+  empty or only `created`, and for no other read. `scripts/check_built_coverage.py` checks the field against real Revit.
+- `harness_call` and `harness_code` accept `keep_reason` (30 to 500 characters) with chat approval. It answers
+  `use_source`, `use_levels` and `use_builtin` in one field. `typed_rows_reason` and `own_function_reason` still
+  work and win when given beside it. Where no refusal uses it, the reply lists it under `ignored`.
+- The sentences of the chat instructions, the `planning` guide, tool descriptions and those refusals come from
+  one table, `rules.py`. A guide file can name a group of it with `rules_from` in place of `rules` and `short`.
+  The guides that `harness_tools` returns keep their fields.
+- Without a plan, `harness_state.stages` lists only the stages that have elements, a failed table or an open
+  repair, and `closing`. It listed every stage before and named the first one without elements as `next`.
+  `stage_note` is given only for a listed stage, and a write reply never says `stage_next: "closing"`. A plan works
+  as before. The unattended `start` answer says that a plan is what gives next calls.
 
 ## [0.3.0] - 2026-12-19
 

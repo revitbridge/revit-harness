@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from revit_bridge.capabilities.store import normalize_pack
 
-from revit_harness import code_literals, element_source as cs
+from revit_harness import ablation, code_literals, element_source as cs, rules
 from revit_harness.errors import ApiError
 from revit_harness.packs import HARNESS_TABLE_NAMES, declared_parameters
 
@@ -712,8 +712,8 @@ def suggest(method, args, rows, revit):
     fields.append(dict(name="set", type="object", required=False,
                        description="Instance parameters by name or BuiltInParameter. Common: " + COMMON_SET.get(tool.name, "")))
     payload = dict(tool=dict(name=tool.name, creates=category, fields=fields), call=call,
-                   next=(f"Send call with harness_call: one call for all rows, no review. Only if {tool.name} cannot do "
-                         f"this work, send harness_code again with own_function_reason ({REASON_MIN}+ characters)."))
+                   next=rules.join(("use_builtin_call", "use_builtin_call_reviewed", "use_builtin"),
+                                  ablation.active()).replace("{tool}", tool.name))
     if template := plan.set_template():
         payload["set"] = template
     if plan.unmapped:

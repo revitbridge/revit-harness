@@ -336,10 +336,14 @@ TOP_OFFSET, BASE_OFFSET, SILL = {"topoffset"}, {"baseoffset", "bottomoffset"}, {
 TO_MM = {None: 1.0, "mm": 1.0, "m": 1000.0, "feet": 304.8}
 NUMBERS = ("double", "number", "float", "int", "integer")
 VERIFY_CALL = "!Verify(row, element)"
-KIND_CHECK = """void KindCheck(Element element, Dictionary<string, object> set, BuiltInParameter key, double expectedMm) {
+CREATED_CALL = re.compile(r"!IsCreated\(element\)|!group\.All\(IsCreated\)")  # CREATE_ONE and CREATE_GROUP
+SILL_KEY = "INSTANCE_SILL_HEIGHT_PARAM"
+KIND_CHECK = """int kindCompared;  // values compared on the current row
+void KindCheck(Element element, Dictionary<string, object> set, BuiltInParameter key, double expectedMm) {
     if (set != null && set.ContainsKey(key.ToString())) return;  // the row's set gives it and reads it back
     var p = element.get_Parameter(key);
     if (p == null || !p.HasValue || p.StorageType != StorageType.Double) return;
+    kindCompared++;
     double actual = p.AsDouble() * 304.8;
     if (Math.Abs(actual - expectedMm) > 0.01)
         throw new InvalidOperationException(key + " is " + Math.Round(actual, 2).ToString(System.Globalization.CultureInfo.InvariantCulture)
@@ -372,10 +376,18 @@ def _expected(param):
 
 
 def fixed_checks(program):
-    """Whether the program that wrote a table checked each element: with a verifier (a built-in's or the caller's
-    verify body) or with the check of its kind (KINDS). KINDS leaves beams out, so a beam table of the built-in
-    counts and a user beam function counts only with a verify body."""
-    return VERIFY_CALL in program or KIND_CHECK in program
+    """The checks that the program of a table holds for each element: ``created`` (IsCreated), ``verify`` (a
+    built-in's verifier or the caller's verify body), ``offsets`` and ``sill`` (the check of its kind, KINDS).
+    element_rows.fixed_checks leaves out those that skipped a row."""
+    kind = program if KIND_CHECK in program else ""
+    offsets = [_kind_call(key) for _, *keys in TOP_OF.values() for key in keys]
+    ran = {"created": CREATED_CALL.search(program), "verify": VERIFY_CALL in program,
+           "offsets": any(call in kind for call in offsets), "sill": _kind_call(SILL_KEY) in kind}
+    return [name for name, found in ran.items() if found]
+
+
+def _kind_call(key):
+    return f"KindCheck(element, row.Set, BuiltInParameter.{key}, "
 
 
 def kind_checks(method):
@@ -386,7 +398,7 @@ def kind_checks(method):
     kind = KINDS.get(method.category or created_category(method.body, method.name) or "")
     if kind == "opening":
         sill = _field(method, SILL)
-        return f"KindCheck(element, row.Set, BuiltInParameter.INSTANCE_SILL_HEIGHT_PARAM, {_expected(sill)});" if sill else ""
+        return f"{_kind_call(SILL_KEY)}{_expected(sill)});" if sill else ""
     if kind not in TOP_OF:
         return ""
     if not any(normal(p["name"]).removesuffix("name") in TOP_LEVEL for p in method.parameters):
@@ -394,8 +406,8 @@ def kind_checks(method):
     top, base = _field(method, TOP_OFFSET), _field(method, BASE_OFFSET)
     has, top_key, base_key = TOP_OF[kind]
     return (f"if (HasTop(element, BuiltInParameter.{has})) {{\n"
-            f"                KindCheck(element, row.Set, BuiltInParameter.{top_key}, {_expected(top)});\n"
-            f"                KindCheck(element, row.Set, BuiltInParameter.{base_key}, {_expected(base)});\n"
+            f"                {_kind_call(top_key)}{_expected(top)});\n"
+            f"                {_kind_call(base_key)}{_expected(base)});\n"
             "            }")
 
 
@@ -709,6 +721,7 @@ def frame(method, dependencies=(), *, settings=False):
         functions.append("""List<T> TypesIn<T>(BuiltInCategory category) where T : Element =>
     Memo((typeof(T), category), () => new FilteredElementCollector(document).OfClass(typeof(T)).OfCategory(category).Cast<T>().ToList());""")
     host = walls = verify = ""
+    record = "created.Add(element.Id.Value);"
     if method.hosted:
         walls = """var walls = new Dictionary<long, List<Wall>>();
 if (rows.Any(item => item.WallId == 0))
@@ -728,7 +741,10 @@ if (rows.Any(item => item.WallId == 0))
         functions.append(KIND_CHECK)
         verify += """
             check = "verify";
+            kindCompared = 0;
             if (element != null) %s""" % checks
+        # Every value of the check, or the row does not count as compared.
+        record += f"\n            if (kindCompared == {checks.count('KindCheck(')}) compared++;"
     loop = LOOP.replace("// host", host).replace("// create", CREATE_GROUP if multiple else CREATE_ONE)
     if method.existing:
         loop = loop.replace('{ "no_host", "ambiguous_host" }', '{ "no_host", "ambiguous_host", "exists" }')
@@ -737,7 +753,9 @@ if (rows.Any(item => item.WallId == 0))
         # How many of the ids belong to each row.
         loop = loop.replace("// record", "created.AddRange(group.Select(item => item.Id.Value));\n            sizes.Add(group.Count);")
         loop = "var sizes = new List<int>();\n" + loop.replace("failed, category };", "failed, category, sizes };")
-    loop = loop.replace("// record", "created.Add(element.Id.Value);")
+    loop = loop.replace("// record", record)
+    if "kindCompared" in record:
+        loop = "int compared = 0;\n" + loop.replace("failed, category };", "failed, category, compared };")
     apply = ""
     if settings:
         functions += [common_names(), FIND_PARAMETER, SET_VALUES]

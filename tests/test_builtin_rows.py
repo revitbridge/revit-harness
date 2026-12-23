@@ -50,8 +50,10 @@ async def test_column_function_gets_the_builtin_with_a_filled_call(server, revit
             dict(x=6000, y=0, level_name="L1", top_level_name="L2", type_name=TYPE,
                  set=dict(material, STRUCTURAL_MATERIAL_PARAM={"material": "C40"}))])
         assert result["set"] == {"STRUCTURAL_MATERIAL_PARAM": {"material": "<material>"}, "Mark": "C"}
-        assert "own_function_reason" in result["next"] and not result.get("missing")
+        assert "create_structural_column cannot" in result["next"] and "keep_reason (30+" in result["next"] and not result.get("missing")
         assert not doc.writes and not model.requests
+        own = await call(client, "code", **COLUMN, keep_reason="Each column needs its own rebar cage.")
+        assert own.get("code") != "use_builtin", own
         # The filled call runs as it is.
         doc.category = "OST_StructuralColumns"
         done = await call(client, "call", **result["call"])

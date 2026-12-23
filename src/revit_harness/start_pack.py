@@ -1,7 +1,7 @@
 """Task book 30 L1: what the first settled harness_mode answer gives the calling agent to start from.
 
 Only local data: pack files, review records and the packaged guides. Revit is not contacted."""
-from revit_harness import builtin_rows, row_sources
+from revit_harness import builtin_rows, row_sources, rules
 from revit_harness.cards import compact
 
 LIMIT = 6000
@@ -75,10 +75,10 @@ def short(rule, limit=RULE_CHARS):
 
 def guide_rules(catalogue):
     """The planning and defaults rules in short form and the names of the other guides."""
-    rules = {name: list(catalogue[name].short) or [short(rule) for rule in catalogue[name].rules]
+    found = {name: list(catalogue[name].short) or [short(rule) for rule in catalogue[name].rules]
              for name in SHORT_GUIDES if name in catalogue}
     others = sorted(name for name in catalogue if name not in SHORT_GUIDES)
-    return dict(rules, other=others) if others else rules
+    return dict(found, other=others) if others else found
 
 
 def tool_line(tool, approved):
@@ -99,7 +99,7 @@ def build(creating, sources, tools, catalogue, limit=None, editing=(), unattende
     if unattended:
         pack["text"] = ("? optional. Creating takes set. approved: true skips review. "
                         "Unattended synchronous writes need no harness_state polling. "
-                        "harness_state.stages gives the next call. Optional plan [{stage or kind, count?}] replaces it.")
+                        + rules.text("start_stages"))
     if sources:
         pack["text"] += " " + ROW_GUIDE
     for key in CUT_ORDER:

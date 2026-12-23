@@ -14,9 +14,8 @@ from tests.test_write_batch import card_ids, entries
 
 pytestmark = pytest.mark.anyio
 CHECKS = ("rows_ok", "count_ok", "nothing_removed", "nothing_moved", "verified")
-CLOSING = ("After the last write returns, call harness_status once and write the final report from built and "
-           "summary. Do not read the model again, probe to count or list what was built, or look up documentation "
-           "for it.")
+CLOSING = ("After the last write returns, call harness_status once and report from built and summary. Read back once "
+           "only tools whose built checks are [] or [created]; else do not read, count, list or look up docs.")
 WALLS = "new FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_Walls).WhereElementIsNotElementType()"
 
 
@@ -101,6 +100,69 @@ async def test_closing_probe_shortcut_and_override(server, revit):
         assert (await call(client, "code", code=count, verify_anyway=True, **probe))["rolled_back"]
         assert len(dry_runs(revit)) == before + 6
         assert len(doc.writes) == 1
+        # Nothing checked an element of a function that returns something else, so memory does not answer for its kind.
+        doc.category = "OST_Levels"
+        opaque = dict(LEVEL, code="return new { Level.Create(document, height).Id };")
+        doc.opaque = True
+        assert (await call(client, "code", **opaque))["ok"] == 1
+        levels = "return new FilteredElementCollector(document).OfClass(typeof(Level)).Count();"
+        assert (await call(client, "code", code=levels, **probe))["rolled_back"]
+        assert (await call(client, "code", code=count, **probe))["notice"] == "already_verified"  # the walls were checked
+
+
+async def test_built_names_the_checks_each_tool_ran(server, revit):
+    """A tool's list is what every write that created something under its name ran. Single calls run none."""
+    doc = Project(revit)
+    column = dict(name="lay_column", task="Columns", code="return Level.Create(document, x);", parameters=[
+        dict(name="x", type="double")], keep_reason="This checks a function that brings no verify body.")
+    verified = dict(column, name="lay_checked", verify="return row.X > 0;")
+    wall = dict(column, name="lay_wall", code="return Wall.Create(document, x, topLevel);",
+                parameters=[dict(name="x", type="double"), dict(name="topLevel", type="string")])
+    async with connect(server(), accepting([])) as client:
+        async def checks():
+            views = [(await call(client, "status"))["built"]["rows"], (await call(client, "status", report="full"))["built"]["rows"],
+                     (await call(client, "status", section="built"))["entries"]]
+            brief, full, page = ({r["name"]: r["checks"] for r in rows} for rows in views)
+            assert brief == full == page
+            return brief
+
+        assert (await call(client, "call", tool="create_wall", rows=ROWS[:2]))["ok"] == 2
+        await call(client, "call", **GRID_CALL)
+        doc.category = "OST_Levels"
+        for function in (column, verified):
+            assert (await call(client, "code", **function, rows=[dict(x=1)]))["ok"] == 1
+        assert await checks() == dict(create_wall=["created", "verify"], create_grid=[], lay_column=["created"],
+                                      lay_checked=["created", "verify"])
+        doc.category = "OST_Walls"
+        for name, state, expected in (("lay_wall", {}, ["created", "offsets"]), ("lay_free", dict(uncompared=1), ["created"]),
+                                      ("lay_opaque", dict(opaque=True), [])):
+            vars(doc).update(dict(uncompared=0, opaque=False) | state)
+            made = await call(client, "code", **dict(wall, name=name), rows=[dict(x=i, topLevel="L2") for i in (1, 2)])
+            assert made["ok"] == 2 and "compared" not in str(made), made
+            assert (await checks())[name] == expected
+
+
+def test_only_successful_writes_decide_the_checks():
+    from revit_harness.built import Built
+    item = dict(name="a", rows=1, failed=[], table=True, **dict.fromkeys(CHECKS, True))
+    both, made = ["created", "verify"], {1: "OST_Walls"}
+    for first, second, expected in (((both, made, 1), ([], {}, 0), both), (([], {}, 0), (both, made, 1), both),
+                                    ((both, made, 1), (["created"], {2: "OST_Walls"}, 1), ["created"]),
+                                    # The journal did not confirm these rows, so no ids are known.
+                                    ((["created"], {}, 5), (both, made, 1), ["created"]),
+                                    ((both, made, 1), ([], {}, 1), [])):
+        built = Built()
+        for checks, ids, ok in (first, second):
+            built.add(dict(item, ok=ok, checks=checks, categories=ids))
+        assert built.tools["a"]["checks"] == expected
+    # A probe by a class built.CLASSES does not map runs once a tool has no check beyond IsCreated.
+    probe = "return new FilteredElementCollector(document).OfClass(typeof({})).GetElementCount();"
+    built = Built()
+    built.add(dict(item, ok=1, checks=both, categories=made))
+    assert not built.reads_unchecked(probe.format("Duct"))
+    built.add(dict(item, name="b", ok=1, checks=["created"], categories={2: "OST_DuctCurves"}))
+    assert built.reads_unchecked(probe.format("Duct")) and built.reads_unchecked(probe.format("MEPCurve"))
+    assert not built.reads_unchecked(probe.format("Wall"))
 
 
 @pytest.mark.usefixtures("individual_entries")
@@ -113,7 +175,7 @@ async def test_individual_builtin_batch_is_recorded(server, revit):
         assert result["state"] == "answered", result
         built = (await call(client, "status"))["built"]
         row, = built["rows"]
-        assert row["name"] == "create_floor" and row["rows"] == row["ok"] == 2
+        assert row["name"] == "create_floor" and row["rows"] == row["ok"] == 2 and row["checks"] == []
         assert set(CHECKS) <= row.keys()
         assert built["totals"]["OST_Floors"]["created"] == 1  # both fake writes return 4242
 
@@ -224,7 +286,8 @@ async def test_literal_category_loop_and_unknown_selector():
 
 async def test_probe_of_table_built_categories_hears_the_fixed_checks_once(server, revit):
     """Task book 32 N4: a hint, once per connection, never a refusal; not for other categories."""
-    from revit_harness.mcp_server import BUILT_HINT
+    from revit_harness import rules
+    BUILT_HINT = rules.text("built_hint")
     doc = Project(revit)
     probe = dict(probe=True, task="Read the marks")
     marks = f'var w = {WALLS}.First(); return w.LookupParameter("Mark").AsString();'

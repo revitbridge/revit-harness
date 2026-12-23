@@ -97,6 +97,13 @@ async def test_each_reply_kind_stays_within_its_budget(monitored, model, revit, 
     cut = report["runs_section"]
     assert cut["page"] == "history" and cut["count"] >= 5 and len(cut["newest"]) == 5
     assert all(isinstance(line, str) and len(line) <= 120 for line in cut["newest"])
+    built = [dict(name=f"{'tool' * 16}{i}", rows=12, ok=12, present=12, checks=checks, pad="x" * 500)
+             for i in range(3) for checks in ([], ["created", "verify", "offsets"])]
+    place = dict(rows=built)
+    reply_budgets.cut_sections([(place, "rows", "built", 6)])
+    lines = place["rows_section"]["newest"]
+    assert lines[0].endswith("... 12/12 present 12 checks created,verify,offsets") and lines[1].endswith("present 12 checks none")
+    assert len(json.dumps(place)) <= 2000
 
 
 @pytest.mark.parametrize("tool, count, first, before", [

@@ -23,6 +23,9 @@ async def test_initial_map_and_ask_is_unchanged(monitored, revit):
         assert "harness_state.stages" in settled["start"]["text"]
         assert len(compact(settled["start"])) <= 6000
         view = (await call(client, "state"))["stages"]
+        # Nothing is planned, built or observed, so no stage is suggested before the closing check.
+        assert view == dict(done=[], open=["closing"], next="closing", call={"harness_status": {"report": "full"}})
+        view = (await call(client, "state", plan=[{"stage": "levels"}]))["stages"]
         assert view["next"] == "levels" and view["call"]["tool"] == "create_level"
         assert view["call"]["rows_from"]["map"]["name"] and len(compact(view)) <= 600
         assert not doc.checks and not doc.writes
@@ -60,6 +63,26 @@ async def test_plan_counts_and_resume(monitored, revit):
         replaced = (await call(client, "state", plan=[{"kind": "wall"}]))["stages"]
         assert replaced["open"] == ["walls"] and not replaced["done"]
         assert (await call(client, "state", plan=[]))["stages"]["next"] is None
+
+
+async def test_without_a_plan_only_what_the_document_shows_is_a_stage(monitored, revit):
+    doc = Project(revit)
+    async with connect(monitored()) as client:
+        await unattended(client)
+        card = await call(client, "call", tool="create_wall", rows=ROWS[:2])
+        first = await call(client, "confirm", **unattended_card(card), **AUTO)
+        assert first["ok"] == 2 and "stage_next" not in first, first  # more may follow this table
+        view = (await call(client, "state"))["stages"]
+        assert (view["done"], view["open"], view["next"]) == (["walls"], ["closing"], "closing")
+        doc.category = "OST_StructuralColumns"
+        doc.fail = {0: "exception"}  # nothing was created, and the failed table still shows the stage
+        failed = await call(client, "call", tool="create_structural_column", rows=[COLUMN])
+        assert failed["stage_next"] == "columns" and failed["repairs_open"] == 1, failed
+        view = (await call(client, "state"))["stages"]
+        assert (view["done"], view["open"]) == (["walls"], ["columns", "closing"])
+        assert view["call"]["tool"] == "create_structural_column"
+        # A plan decides alone.
+        assert (await call(client, "state", plan=[{"stage": "rooms"}]))["stages"]["open"] == ["rooms"]
 
 
 async def test_missing_walls_advise_but_the_host_lookup_decides_each_row(monitored, revit):

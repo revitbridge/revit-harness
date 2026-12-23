@@ -47,16 +47,16 @@ CODES = {
     "expect_required": ("expect: one {category, added or deleted or unchanged: true} per changed category on each "
                         "writing user tool call.",
                         {"tool": "my_tool", "params": {"count": 2}, "expect": [{"category": "OST_Walls", "added": 2}]}),
-    "use_source": ("rows_from from the suggested source in place of the typed rows, or typed_rows_reason with "
-                   "20 characters or more.", FORMS["rows_from"][1]),
+    "use_source": ("rows_from from the suggested source in place of the typed rows, or keep_reason with "
+                   "30 characters or more.", FORMS["rows_from"][1]),
     "use_levels": ("rows_from: the suggested table crossed with levels in place of the typed rows, or "
-                   "typed_rows_reason with 20 characters or more.",
+                   "keep_reason with 30 characters or more.",
                    {"tool": "create_wall", "rows_from": {"source": "table", "text": "x1,y1,x2,y2\n0,0,6000,0",
                     "cross": {"source": "levels", "storeys": ["F2", "F3"], "pairs": True},
                     "map": {"start_x": "x1", "start_y": "y1", "end_x": "x2", "end_y": "y2",
                             "level_name": "level", "top_level_name": "next_level"}}}),
     "use_rows": ("one harness_call per kind of element with rows or rows_from.", FORMS["rows"][1]),
-    "use_builtin": ("harness_call with the suggested built-in and the same rows, or own_function_reason with 30 "
+    "use_builtin": ("harness_call with the suggested built-in and the same rows, or keep_reason with 30 "
                     "characters or more.", FORMS["rows"][1]),
     "no_rows": ("a source, arguments and where that match at least one row; preview: true counts them.",
                 {"tool": "create_wall", "rows_from": {"source": "grid_segments", "cross": LEVELS, "map": WALLS},

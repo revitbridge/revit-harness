@@ -11,7 +11,8 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 ```
 
 `scripts/check_run_first_rows.py --model <open copy>` checks run-first row functions against real Revit
-with a stub monitor.
+with a stub monitor. `scripts/check_built_coverage.py --model <open copy>` compares the `checks` of each
+`harness_status.built` row with the row checks expected for that tool.
 
 The suite runs in parallel worker processes. Add `-n 0` to run one test in a single process.
 
@@ -101,6 +102,11 @@ The suite runs in parallel worker processes. Add `-n 0` to run one test in a sin
   helper reference. Use `harness_tools` with `kind: guides` and `names` to get
   rules and helper signatures. Track full reads in `harness_status.guides_read`.
   A guide may give one `short` form per rule for `start`. Full reads never include it.
+  `rules.py` is the only source of the sentences in the chat instructions, the `planning` guide, the tool
+  descriptions and the `next` of `use_source`, `use_levels`, `use_rows` and `use_builtin`. A guide takes its rules
+  and short forms from there with `rules_from: <group>` in place of `rules` and `short`. Never write a sentence
+  twice and never edit instruction text by replacement: a rule's tags say which experiment switches drop it.
+  The 0.2.0 texts are separate constants.
   Use the usual BM25 threshold on trigger phrases to add at most one guide
   to a writer's prompt. The short `defaults` guide has no triggers and is
   available only on request. Keep defaults there and point to them from
@@ -578,9 +584,14 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Limit guarded row writes to 128 rows per callback.
   Count typed rows per tool, connection and document across calls, so tables of 12, 16 and 16 rows add up.
   In unattended mode, run typed rows as supplied. Never read primitives or levels to find a replacement
-  for a typed table or preview. Report `typed_rows_reason` in `ignored`. Above 20 rows, build `rows_typed`
+  for a typed table or preview. Report `typed_rows_reason`, and `keep_reason` where no other rule uses it, in
+  `ignored`. Above 20 rows, build `rows_typed`
   from the supplied fields. Name the tool and the table form in it, so one tool's notice does not hide
   another's. Use the existing cross-level advice when a table repeats on another storey.
+  `level` in `rules.py` says per mode whether `use_source`, `use_levels`, `use_rows` and `use_builtin` refuse or
+  only hint, and enforcement reads it. `use_rows` has no reason field.
+  With chat approval, `keep_reason` (30 to 500 trimmed characters) stands for both `typed_rows_reason` and
+  `own_function_reason` and is recorded under those names. Either of these given beside it wins.
   Only in ask mode, above 20 typed rows, try sources unless typed_rows_reason has 20 trimmed characters or more.
   Keep that reason on the report row. Cache each bounded primitive read per connection, watcher, document and
   change sequence for eight documents, sharing grids and line kinds and keying regions by level.
@@ -1282,14 +1293,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   common English names are resolved), one line per source with arguments and fields, healthy visible saved user tools
   with description, parameter names and `approved: true` under a recorded approval, the planning and
   defaults rules in short form, the other guide names and three filled calls (in ask mode the second types one storey as a
-  `table` crossed with levels). It says unattended synchronous writes need no `harness_state` polling. Cut saved tools, then sources,
+  `table` crossed with levels). It says unattended synchronous writes need no `harness_state` polling and that a plan gives next calls. Cut saved tools, then sources,
   then creating tools, with `<list>_more` and `<list>_page`. Count both guides in `guides_read`.
   The mode question says so in `next`.
 - In unattended chat, `harness_mode` and `harness_state` accept a replacement `plan` of stages or kinds with optional
-  counts. Skip omitted stages. Without a plan use all of `guides/stages.yaml`. Keep the plan, progress and guarded
+  counts. Skip omitted stages. Without a plan use the stages of `guides/stages.yaml` that have a count above
+  zero, a failed table or an open repair, and `closing`. Keep the plan, progress and guarded
   repeat keys in the host's document report memory across connections. Use existing summary, built and repair
   evidence only. Show `harness_state.stages` within 600 characters and `stage_next` on change.
+  Without a plan never send `stage_next: "closing"`: more tables may follow.
   Report missing prerequisites, including a current complete observation of zero walls, in `stage_note`.
+  Without a plan give it only for a stage that is shown.
   Let the wall lookup at placement time report `no_host` per row.
 - In unattended chat, keep the newest 5,000 creating observations in `harness/experience.jsonl` without caller
   names, IDs or values. Count each clean shape once per connection at close. After two clean connections prefer
@@ -1437,9 +1451,16 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and `monitor_notes`. At task end call `harness_status` with `report: 'full'` and show the designer `unattended_report`.
   Brief and full chat status include built for this connection and document, grouped by function or tool with requested and
   successful rows, zero-based failed indices, five checks, created and present counts and category totals.
+  Each row's `checks` names the row checks (`created`, `verify`, `offsets`, `sill`) that ran on every successful row
+  of every write with `ok` above 0 under that name (`element_rows.fixed_checks`). Name `offsets` or `sill` only when the
+  program's own `compared` count, which never leaves the harness, equals the successful rows: an unconnected top, a missing
+  parameter or a value given in `set` compares nothing. Fewer returned ids than successful rows, and single calls, give an empty list.
   Check up to 5,000 distinct IDs in one guarded read (180 ms callback, one second overall), returning null for unknown presence.
   In unattended mode run requested read batches and probes, even with a current summary or covered categories.
   In ask mode return built with already_verified instead of running a covered counting or listing probe unless verify_anyway is true.
+  Neither this nor `in_summary` answers a probe that reads a category or an element id of a tool whose `checks` are empty
+  or only `created` (`Built.reads_unchecked`), because the closing rule asks for that read. While such a tool exists, a
+  probe by a class outside `built.CLASSES` also runs. Read batches keep `in_summary`.
   Require return and document collectors filtered by literal built-in category, a braced foreach over a literal category
   array or a class in built.CLASSES, all covered by built. Check interpolation expressions too.
   Allow only the calls and members in built.METHODS and built.MEMBERS for collection, loops, lists and strings,
@@ -1463,10 +1484,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   processes and calls by name run normally. `read_anyway` or `verify_anyway` runs it.
   A `harness_code` probe that `built.reads_only` accepts, whose collectors all select a literal category or a
   class in `built.CLASSES` and that reads by id only `GetElement(x.LevelId)` or `GetElement(x.GetTypeId())`,
-  gets a `hint` once per connection when tables (not single calls) of this connection whose program ran the
-  row checks (`element_source.fixed_checks`: a verifier, built-in or the caller's, or the check of its kind) created every
-  category it reads on the open document: "These elements passed the fixed row checks (level, top level,
-  offsets, host). harness_status built and summary list them." Read the document header only after that local
+  gets a `hint` once per connection when tables (not single calls) of this connection whose program ran more
+  than IsCreated (`element_source.fixed_checks`) created every category it reads on the open document: "These
+  elements passed their row checks; harness_status built lists which." Read the document header only after that local
   check passes. Never refuse for it (task book 32 N4).
   Scope runs, summaries, derived counts, review problems and all four histories to the open document
   plus unidentified actions. Identify an open document by the pair (`watch_id`, `document_id`).

@@ -6,6 +6,13 @@ if (failed.GetArrayLength() != 1 || failed[0].GetProperty("index").GetInt32() !=
     || failed[0].GetProperty("error").GetString() != "FAMILY_TOP_LEVEL_OFFSET_PARAM is 300 mm, expected 0 mm."
     || checkedRun.GetProperty("created").GetArrayLength() != 2 || checkedDoc.Made.Count != 2)
     throw new Exception("checked: " + checkedRun);
+if (checkedRun.GetProperty("compared").GetInt32() != 2) throw new Exception("compared: " + checkedRun);
+// An unconnected column has no top level, and one offset may be missing: nothing or not everything is compared.
+foreach (var gone in new[] { BuiltInParameter.FAMILY_TOP_LEVEL_PARAM, BuiltInParameter.FAMILY_BASE_LEVEL_OFFSET_PARAM }) {
+    var looseRun = JsonSerializer.SerializeToElement(Checked.Execute(new Document { Without = gone }, null)).GetProperty("Value");
+    if (looseRun.GetProperty("compared").GetInt32() != 0 || looseRun.GetProperty("created").GetArrayLength() < 2)
+        throw new Exception("not compared: " + looseRun);
+}
 var skippedDoc = new Document();
 var skippedRun = JsonSerializer.SerializeToElement(Skipped.Execute(skippedDoc, null)).GetProperty("Value");
 if (skippedRun.GetProperty("failed").GetArrayLength() != 0 || skippedDoc.Made.Count != 3)
@@ -34,6 +41,7 @@ class Parameter {
 }
 class Document {
     public List<Element> Made = new();
+    public BuiltInParameter? Without;
     // A stand-in for a column function that leaves a top offset on the second row: before
     // regeneration Revit already reports the stored offset.
     public Element Place(double x) {
@@ -41,6 +49,7 @@ class Document {
         column.P[BuiltInParameter.FAMILY_TOP_LEVEL_PARAM] = new() { Value = new ElementId(5) };
         column.P[BuiltInParameter.FAMILY_TOP_LEVEL_OFFSET_PARAM] = new() { Value = (x == 2 ? 300 : 0) / 304.8 };
         column.P[BuiltInParameter.FAMILY_BASE_LEVEL_OFFSET_PARAM] = new() { Value = 0.0 };
+        if (Without is BuiltInParameter gone) column.P.Remove(gone);
         Made.Add(column);
         return column;
     }

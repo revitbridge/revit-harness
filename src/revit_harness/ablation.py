@@ -22,6 +22,10 @@ def read():
     return names
 
 
+def active():
+    return _active.get()
+
+
 def on(name):
     return name in _active.get()
 

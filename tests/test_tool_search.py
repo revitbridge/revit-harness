@@ -67,6 +67,8 @@ def before_t72(tools):
             if name != "harness_confirm":
                 fields = item.input_schema["properties"]
                 assert fields.pop("typed_rows_reason")["minLength"] == 20
+                keep = fields.pop("keep_reason")
+                assert (keep["minLength"], keep["maxLength"]) == (30, 500)
                 assert output.pop("rows_from")["type"] == "object"
                 # Task book 30 L2 and L4: rewritten spellings, the authors' parameter texts and the row sample.
                 assert output.pop("normalized") == {"type": "array", "items": {"type": "string"}}
@@ -90,8 +92,8 @@ def before_t72(tools):
                 assert "5000" in fields.pop("rows_from")["description"]
                 if name == "harness_code":
                     assert fields.pop("single_body")["type"] == "boolean"
-                    from revit_harness import element_rows, mcp_server
-                    advice = mcp_server.TABLE_ADVICE + " "
+                    from revit_harness import rules
+                    advice = rules.text("table") + " "
                     assert advice in item.description
                     assert fields.pop("own_function_reason")["minLength"] == 30
                     item.description = item.description.replace(advice, "")
@@ -99,9 +101,10 @@ def before_t72(tools):
                     item.description = item.description.replace("Only run-once parameters need defaults.", "Every parameter needs a default.")
                     output.pop("counts")
                 else:
-                    from revit_harness import mcp_server
-                    assert mcp_server.CALL_TABLES in item.description
-                    item.description = item.description.replace(mcp_server.CALL_TABLES, "")
+                    from revit_harness import rules
+                    tables = rules.text("call_tables") + " "
+                    assert tables in item.description
+                    item.description = item.description.replace(tables, "")
             else:
                 output.pop("tool")
             for key in ("rows", "ok", "ids", "seconds", "element_level", "first", "last", "save_error"):

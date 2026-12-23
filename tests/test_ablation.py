@@ -1,11 +1,12 @@
 """Experiment runs use the same bridge, monitor and in-memory MCP clients as the controls."""
 import json
+import re
 
 import pytest
 
 from pydantic import ValidationError
 
-from revit_harness import ablation, api_hints, cli, mcp_server, row_forms
+from revit_harness import ablation, api_hints, cli, mcp_server, row_forms, rules
 from tests.test_api_hints import compiler, diagnostic
 from tests.test_autonomy import AUTO, unattended, unattended_card
 from tests.test_builtin_rows import COLUMN
@@ -179,16 +180,18 @@ async def test_context(monitored, revit, monkeypatch, off):
         _, answer = await question_and_answer(client, "unattended")
         assert ("start" in answer) != off
         tools = {t.name: t.description for t in (await client.list_tools()).tools}
-        advice = (mcp_server.SOURCE_ADVICE, mcp_server.LOOP_ADVICE, mcp_server.TABLE_ADVICE, mcp_server.CALL_TABLES)
+        advice = [rules.text(name) for name in ("source", "loop", "table", "call_tables")]
         shown = [host.instructions(), *tools.values()]
         assert all(any(text in s for s in shown) != off for text in advice)
-        assert any(mcp_server.TABLE_FACTS in s for s in shown) == off
-        rules = (await call(client, "tools", names=["planning"]))["tools"][0]["rules"]
-        short = host.planning_rules(mcp_server.guides.catalogue["planning"].short)
-        for kept in (rules, short):
-            assert any(mcp_server.TABLE_WORDS.search(rule) for rule in kept) != off and any("wait: false" in r for r in kept)
+        assert any(rules.text("table_facts") in s for s in shown) == off
+        planning = (await call(client, "tools", names=["planning"]))["tools"][0]["rules"]
+        for kept in (planning, host.planning_rules(short=True)):
+            assert any(re.search(r"\brows?(_from)?\b|\btables?\b|name the source", r, re.I) for r in kept) != off
+            assert any("wait: false" in r for r in kept)
         assert ("See planning guide" in shown[0]) != off
         assert ("stages" in await call(client, "state")) != off
+        if not off:
+            await call(client, "state", plan=[{"stage": "walls"}, {"stage": "rooms"}])
         card = await call(client, "call", tool="create_wall", rows=ROWS[:12])
         result = await call(client, "confirm", **unattended_card(card), **AUTO)
         assert result["state"] == "done" and len(result["ids"]) == (12 if off else 8), result
@@ -286,7 +289,7 @@ async def test_no_advice_about_checks_that_do_not_run(server, revit, monkeypatch
     Rows(revit)
     host = server()
     text = host.instructions()
-    assert len(text) < 2500 and (mcp_server.BUILTIN_SKIP in text) == (value != "no-row-checks")
+    assert len(text) < 2500 and (rules.text("builtin_skip") in text) == (value != "no-row-checks")
     assert ("single built-in creating calls may skip review" in text) == (value == "no-row-checks")
     assert ("harness_call, no review." in text) == (not value)
     async with connect(host, accepting([])) as client:
@@ -298,8 +301,8 @@ async def test_no_advice_about_checks_that_do_not_run(server, revit, monkeypatch
         assert any("Poll harness_state" in r for r in planning) and any("spare" in r for r in planning) == (value != "no-row-checks")
         if value == "no-tables":
             return
-        rules = (await call(client, "tools", names=["code"]))["tools"][0]["rules"]
-        assert "IsCreated" in rules[0] and ("The monitor reviews each table." in rules[0]) == bool(value), rules
+        code = (await call(client, "tools", names=["code"]))["tools"][0]["rules"]
+        assert "IsCreated" in code[0] and ("The monitor reviews each table." in code[0]) == bool(value), code
         suggested = await call(client, "code", **COLUMN)
         assert suggested["code"] == "use_builtin" and ("no review" in json.dumps(suggested)) == (not value)
 
@@ -311,6 +314,8 @@ async def test_code_writes_get_no_stage_table(monitored, model, level_counts, mo
     model.turns.append(reply(**APPROVE))
     async with connect(monitored(no_generalize=True, trace=trace)) as client:
         await unattended(client)
+        if not off:
+            await call(client, "state", plan=[{"stage": "rooms"}])
         done = await call(client, "confirm", **unattended_card(await call(client, "code", **ARGS)), **AUTO)
         assert done["monitor_reviewed"] and ("stage_next" in done) != off, done
         guides = await call(client, "tools", kind="guides")

@@ -16,7 +16,7 @@ from revit_bridge.spec.models import projection_hash
 
 from revit_harness import ablation
 from revit_harness import api_hints, builtin_rows, code_literals, element_source as cs, evolution, helpers, lean_spec, written_code
-from revit_harness import row_mapping, row_sources, row_table, source_reads, typed_sources, written_elements
+from revit_harness import row_mapping, row_sources, row_table, rules, source_reads, typed_sources, written_elements
 from revit_harness.change_evidence import document_key
 from revit_harness.cards import CodeSpec, SavedTool, code_too_long, single_card, unattended_code
 from revit_harness.errors import ApiError, FieldError
@@ -34,7 +34,6 @@ CODE_LIMIT = 176_000
 EXISTING_SHOWN = 5
 WIRE_LIMIT = 16 * 1024 * 1024
 NOTICE = "Write the code for one element and pass what varies as rows."
-LIMITS = "rows: 1 to 500; rows_from: up to 5,000 generated rows."
 SET_FIELD = dict(name="set", type="object", required=False, description="Any instance parameter of the created element.")
 NOT_ROWABLE = frozenset({"OST_Levels", "OST_Grids", "OST_Views", "OST_Materials", "(types)"})
 CREATING_BUILTINS = frozenset({
@@ -149,7 +148,7 @@ def creator(revit, category):
 
 def use_rows(revit, category, count):
     return ApiError(422, "use_rows", f"This code creates {count} {category}. Send them as one element table.",
-                    next=LIMITS, **creator(revit, category),
+                    next=rules.text("use_rows"), **creator(revit, category),
                     or_write="If no tool has the fields you need, send harness_code with name, parameters, "
                              "the code for ONE element, and rows. It becomes a tool.")
 
@@ -571,18 +570,22 @@ async def recount(query, directories, payload):
         return
 
 
-async def check_ask_source(cache, method, rows, stamp):
-    """Only ask mode can substitute a source proposal for the caller's table."""
+async def check_typed(cache, method, rows, stamp):
+    """Propose a source or one storey in place of the caller's table, where rules.py refuses it in this mode.
+    A mode that only hints never reads the model for a proposal."""
+    source, levels = (rules.refuses(rule, unattended_code.get()) for rule in ("use_source", "use_levels"))
+    if not (cache and (source or levels)):
+        return
     integers = {p["name"] for p in method.parameters if p["type"] in ("int", "integer")}
     kind = method.category or builtin_rows.created_category(method.body, method.name) or ""
     params = [p["name"] for p in method.parameters]
     clock = current().clock.monotonic
     start = clock()
-    if cache and (suggestion := await cache.match(rows, stamp, integers, kind, params)):
+    if source and (suggestion := await cache.match(rows, stamp, integers, kind, params)):
         raise ApiError(422, "use_source", "A document source matches these rows. Nothing was written.",
                        rows=len(rows), rows_from=suggestion)
     # Task book 32 N3: storeys that repeat, in what is left of the same 500 ms.
-    if cache and (storeys := await cache.storeys(rows, stamp, typed_sources.MATCH_SECONDS - (clock() - start))):
+    if levels and (storeys := await cache.storeys(rows, stamp, typed_sources.MATCH_SECONDS - (clock() - start))):
         suggestion, count = storeys
         raise ApiError(422, "use_levels", "These storeys repeat the same rows. Nothing was written.",
                        rows=count, rows_from=suggestion)
@@ -655,8 +658,8 @@ async def prepare_rows(args, tickets, queries, directories, cache=None):
         document = reads.snapshot.document.get("document_id")
         if not generated and (len(parsed.rows) > 20
                               or cache and cache.typed_total(document, method.name, parsed.rows) > 20):
-            if not unattended_code.get() and not args.get("typed_rows_reason"):
-                await check_ask_source(cache, method, parsed.rows, stamp)
+            if not args.get("typed_rows_reason"):
+                await check_typed(cache, method, parsed.rows, stamp)
             if not ablation.skipped("no-context", "rows_typed"):
                 summary["rows_typed"] = row_sources.typed_notice(parsed.rows, method.name, brief=unattended_code.get())
         key = secrets.token_urlsafe(24)
@@ -707,7 +710,8 @@ async def propose(args, session, reads=None, *, repair=None):
     if "code" in args and not (args.get("batch_entries") or args.get("sibling")):
         if reason := args.get("own_function_reason"):
             plan["own_function_reason"] = reason
-        elif refusal := await asyncio.to_thread(builtin_rows.suggest, method, args, rows, revit):
+        elif rules.refuses("use_builtin", unattended_code.get()) and (
+                refusal := await asyncio.to_thread(builtin_rows.suggest, method, args, rows, revit)):
             raise refusal
     elif (held := args.get("held")) and held["reason"]:
         plan["own_function_reason"] = held["reason"]
@@ -735,8 +739,8 @@ async def propose(args, session, reads=None, *, repair=None):
     if typed and (len(rows) > 20 or cache and cache.typed_total(document, method.name, rows) > 20):
         if reason := args.get("typed_rows_reason"):
             plan["typed_rows_reason"] = reason
-        elif work and not unattended_code.get():
-            await check_ask_source(cache, method, rows, reads.stamp)
+        elif work:
+            await check_typed(cache, method, rows, reads.stamp)
         if not ablation.skipped("no-context", "rows_typed"):
             plan.setdefault("summary", {})["rows_typed"] = row_sources.typed_notice(
                 rows, method.name, brief=unattended_code.get())
@@ -879,8 +883,15 @@ def finish(revit, spec, summary, document):
     return published if summary["state"] == "done" else None
 
 
-def fixed_checks(plan):
-    return bool(plan["looped"] and cs.fixed_checks(plan["programs"][0][0]))
+def fixed_checks(plan, parts, ok):
+    """The row checks that ran on every one of the ``ok`` rows. Entries that run one by one pass through no row
+    loop, and a function that returns something else than its element leaves nothing to check."""
+    receipts = [part["result"] for part, size in parts if valid_receipt(part.get("result"), size)]
+    if not plan["looped"] or not ok or sum(len(data["created"]) for data in receipts) < ok:
+        return []
+    compared = sum(n for data in receipts if type(n := data.get("compared")) is int)
+    return [name for name in cs.fixed_checks(plan["programs"][0][0])
+            if name not in ("offsets", "sill") or compared == ok]
 
 
 def row_records(plan, outcome):

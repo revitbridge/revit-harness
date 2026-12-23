@@ -9,9 +9,9 @@ from revit_bridge.capabilities.store import SolidifiedTool
 from revit_bridge.validators.base import extract_ids
 
 from revit_harness import ablation
-from revit_harness import element_rows, generalize, generalize_checks, helpers, loop_results, monitor, ports, template_review, written_code
+from revit_harness import element_rows, generalize, generalize_checks, helpers, loop_results, monitor, ports, rules, template_review, written_code
 from revit_harness.call_timing import Activity
-from revit_harness.cards import CodeSpec, careful_code
+from revit_harness.cards import CodeSpec, careful_code, unattended_code
 from revit_harness.code_checks import change_counts, expected_counts
 from revit_harness.document_changes import DocumentHeader, append_batch_record, document_state
 from revit_harness.errors import ApiError
@@ -171,7 +171,7 @@ async def check_table(host, spec, measured):
     if spec.single_body:
         ignored.update(element_rows.NOT_ROWABLE)
     for name, count in categories.items():
-        if name not in ignored and type(count) is int and count >= 5:
+        if name not in ignored and type(count) is int and count >= 5 and rules.refuses("use_rows", unattended_code.get()):
             raise await asyncio.to_thread(element_rows.use_rows, ports.current().revit, name, count)
     if all(type(n) is int and n >= 0 for n in categories.values()) and sum(categories.values()) == total:
         box["row_measurement"] = True

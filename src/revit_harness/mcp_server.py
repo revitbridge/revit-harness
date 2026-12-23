@@ -27,7 +27,7 @@ from revit_bridge.validators.base import extract_ids
 
 from revit_harness import ablation, built as closing, builtin_rows, element_rows, model_summary, row_sources, row_table, status_report
 from revit_harness import call_retries, parameter_names, repeat_builds, reply_budgets, row_forms, start_pack
-from revit_harness import experience, stages, written_elements
+from revit_harness import experience, rules, stages, written_elements
 from revit_harness.parameter_names import EXPLICIT_IDS, explicit_ids
 from revit_harness.element_rows import CREATING_BUILTINS
 from revit_harness import (
@@ -110,15 +110,6 @@ LEAVE_TOOLS = "Leave these for the designer. List them in your final report."
 ASK_TOOLS = ("Ask the designer which tools to keep, discard or accept for fresh review. "
              "Relay their choices with review_ticket and designer_reply in harness_review_tools. "
              "Without an answer, leave them pending.")
-BUILTIN_SKIP = "Unattended built-in creating tools may skip review and grant charges for 500 writes. "
-CHAT_APPROVAL = (
-    "2. Confirm autonomy_ready with designer_decision autonomy. "
-    + BUILTIN_SKIP +
-    "Unattended: ask nothing, use defaults, report every assumption. "
-    "In ask, show ask_in_chat and ask_options. Wait, never answer for the designer. "
-    "Send harness_confirm: session_id, card_id, verbatim designer_reply, designer_decision. "
-    "Decline via harness_decline. Forms use harness_answer.\n"
-)
 DIRECT_INTRO_020 = (
     "revit-harness runs Revit changes for a designer; each change is a card a person approves. Follow this "
     "protocol; the designer does not need to paste any rules.\n"
@@ -155,63 +146,14 @@ INSTRUCTIONS_020 = DIRECT_ROUTING + DIRECT_APPROVAL + DIRECT_REVIEW_AND_CODE + (
     "6. Results. Report element ids and what the harness returned; do not invent values. Give values in each "
     "tool's declared units. Every result that needs a next step says so in its next field."
 )
-GUIDE_ADVICE = 'Before geometry edits or creation, call harness_tools with names: ["reference-geometry"].'
-LOOP_ADVICE = ("Split the task by kind of element. Send one kind per call: the tool and a rows table with "
-               "what varies (type, position, levels).")
-# Built-in tables first: a calling agent that believes built-ins take one element per call writes its own functions.
-TABLE_ADVICE = ("Five or more of one kind go as one table: a built-in creating tool takes rows (1 to 500) or rows_from "
-                "(up to 5,000) with per-row set: {parameter: value} in one harness_call, no review. Only if none "
-                "creates the kind, use harness_code for a row function. Code creating them in its own loop is refused.")
-CALL_TABLES = (
-    "Use tool with rows or rows_from to create one kind. Built-in creating tools take tables too, for example "
-    '{"tool": "create_structural_column", "rows_from": {"source": "grid_intersections", "cross": {"source": "levels", '
-    '"pairs": true}, "map": {"x": "x", "y": "y", "level_name": "level", "top_level_name": "next_level", '
-    '"type_name": {"value": "C 600x600"}}, "set": {"STRUCTURAL_MATERIAL_PARAM": {"value": {"material": "C30"}}}}}. ')
 COORDINATE_HINT = ("These values look like coordinates typed from the model, so derive them from the elements "
                    'as shown by harness_tools with names: ["reference-geometry"].')
 DROPPED_HINT = "This card drops a check that failed earlier for the same tool, so explain why in the code and description."
-# Task book 32 N4: once per connection, on a read-only probe of categories built by fixed-check tables.
-BUILT_HINT = ("These elements passed the fixed row checks (level, top level, offsets, host). harness_status built "
-              "and summary list them.")
-CLOSING = ("After the last write returns, call harness_status once and write the final report from built and "
-           "summary. Do not read the model again, probe to count or list what was built, or look up documentation "
-           "for it.")
 PREVIOUS_FAILURE_NEXT = ("An earlier run of this tool failed its check and its changes are still in the model "
                          "unless they were removed. Probe for what it left before running again.")
-SOURCE_ADVICE = ("Do not type element data. Name the source: grids, levels, lines, CAD layers and blocks, regions, "
-                 "room edges, existing elements, or a table copied as text or given as a file. ")
-# Experiment switches (ablation.py): what no-context keeps of TABLE_ADVICE (limits, no advice), what no-tables
-# says instead of LOOP_ADVICE, planning rules that depend on tables and the table-only half of one rule.
-TABLE_FACTS = ("Built-in creating tools and harness_code take rows (1 to 500) or rows_from (up to 5,000). "
-               "Code creating five or more of one kind in its own loop is refused.")
-SINGLE_ADVICE = ("Create one element per harness_call with params. Use harness_code only if no built-in creates "
-                 "the kind.")
 TABLES_OFF = ("Table tools are off in this session. Send one element per harness_call with params, or write code "
               "with harness_code.")
-TABLE_WORDS = re.compile(r"\brows?(?:_from)?\b|\btables?\b|name the source", re.IGNORECASE)
-SPARE = "Built-in rows spare builtin_left. "
-SPARE_SHORT = SPARE + "Every write reply carries it,"
-SPARE_SINGLE = "Built-in creating calls spare builtin_left. "
-INSTRUCTIONS = (
-    "Read mode_notice on first tool call. Answer once via harness_mode (mode, mode_ticket), retry.\n"
-    "1. harness_tools lists inputs. Use harness_call. Mark inferences derived. "
-    "Batch 1-50 built-in reads in calls. "
-    + SOURCE_ADVICE + LOOP_ADVICE + " " + TABLE_ADVICE + " "
-    "Use harness_request only for unmapped sentences. See planning guide. "
-    "Never send a request again if told not to. "
-) + ROUTING_END + CHAT_APPROVAL + (
-    "3. agent_review_required: harness_confirm review \"approve\" and a review_reason "
-    "if tool, values and targets match, else harness_decline.\n"
-    "4. " + GUIDE_ADVICE + " C# method body in transaction (document, parameters). End with return. considered is optional.\n"
-    "5. Read harness_state.repairs only when a reply shows repairs_open above 0; repair or abandon each item. "
-    "In ask, for new_tools call harness_review_tools once. "
-    "Leave tools pending unattended or without designer reply. "
-    "List approvals and reasons. "
-    + CLOSING + " Use report: 'full'; show the designer unattended_report. "
-    "Report the harness's results and checks in text and do not write scripts or render images, "
-    "plots or files to illustrate or re-check them unless the designer asks.\n"
-    "6. Report element ids, use declared units, do not invent. Follow next."
-)
+INSTRUCTIONS = rules.instructions()
 DELEGATE_STOPS = ("planner_budget", "no_tool_fits", "planner_output_cut", "model_calls", "coder_not_configured",
                   "invalid_args", "model_not_configured", "provider_error", "empty_reply", "lean_unsupported",
                   "turn_budget", "no_vision_model", "request_failed")
@@ -233,33 +175,41 @@ DELEGATE_FALLBACK = ("when stop_code is one of " + ", ".join(DELEGATE_STOPS)
 DELEGATE_REPORT = ("A harness_request answer by itself never changes Revit. Report a change only from a "
                    "harness_confirm, harness_call or harness_code result that carries an execution.")
 DELEGATE_CODE_REVIEW = "For a code card, read the code and confirm it does only what the designer asked."
-DELEGATE_INSTRUCTIONS = (
-    "Send the designer's message in their own words to harness_request first, with any context items. "
-    "The harness planner reads Revit, chooses tools and writes code when enabled. Do not read Revit yourself "
-    "or re-derive its results. Use harness_call or harness_code yourself " + DELEGATE_FALLBACK + ". "
-    "Never resend a stopped request. Follow next for pending cards and forms. For " + ", ".join(DELEGATE_END) +
-    ", report to the designer and end. Never take over that change. Decline a form your own call replaces. "
-    "Answering it needs the planner. For client_approves, decline the model card, then use your own harness_call "
-    "for the same change. Your client asks the designer to approve it. Without an approval UI, report writes "
-    "to the designer. Listed read-only tools can still read. " + LOOP_ADVICE + " "
-    "List derived inputs in harness_call. Never present "
-    "a derived value as stated. Use harness_status for connection checks.\n"
-    "Relay forms and cards. Use harness_answer with what the designer already said, "
-    "or ask the designer. Never choose for them. Check each card's tool, values and elements against the "
-    "designer's request. " + DELEGATE_CODE_REVIEW + " If it matches and this server can confirm it, call harness_confirm at once. "
-    "Only the designer approves writes, in the client prompt or through a grant. Never ask for confirmation in chat.\n"
-    "For agent_review_required, call harness_confirm with session_id, card_id, review \"approve\" and a "
-    "review_reason only for an exact match. Otherwise call harness_decline and say why. If any result has "
-    "new_tools, call harness_review_tools once before the final summary. " + DELEGATE_REPORT
-    + " Report the result, element IDs and values in the tool's declared units. List each change you approved "
-    "by review and why. " + REPORT_NEXT + " " + GUIDE_ADVICE
-)
 
 
-def instructions_for(route, chat_approval=True):
+def delegate_instructions(switches=()):
+    kind = rules.join(("loop", "single"), switches)
+    return (
+        "Send the designer's message in their own words to harness_request first, with any context items. "
+        "The harness planner reads Revit, chooses tools and writes code when enabled. Do not read Revit yourself "
+        "or re-derive its results. Use harness_call or harness_code yourself " + DELEGATE_FALLBACK + ". "
+        "Never resend a stopped request. Follow next for pending cards and forms. For " + ", ".join(DELEGATE_END) +
+        ", report to the designer and end. Never take over that change. Decline a form your own call replaces. "
+        "Answering it needs the planner. For client_approves, decline the model card, then use your own harness_call "
+        "for the same change. Your client asks the designer to approve it. Without an approval UI, report writes "
+        "to the designer. Listed read-only tools can still read. " + (kind and kind + " ") +
+        "List derived inputs in harness_call. Never present "
+        "a derived value as stated. Use harness_status for connection checks.\n"
+        "Relay forms and cards. Use harness_answer with what the designer already said, "
+        "or ask the designer. Never choose for them. Check each card's tool, values and elements against the "
+        "designer's request. " + DELEGATE_CODE_REVIEW + " If it matches and this server can confirm it, call harness_confirm at once. "
+        "Only the designer approves writes, in the client prompt or through a grant. Never ask for confirmation in chat.\n"
+        "For agent_review_required, call harness_confirm with session_id, card_id, review \"approve\" and a "
+        "review_reason only for an exact match. Otherwise call harness_decline and say why. If any result has "
+        "new_tools, call harness_review_tools once before the final summary. " + DELEGATE_REPORT
+        + " Report the result, element IDs and values in the tool's declared units. List each change you approved "
+        "by review and why. " + REPORT_NEXT + " " + rules.text("geometry_guide")
+    )
+
+
+DELEGATE_INSTRUCTIONS = delegate_instructions()
+
+
+def instructions_for(route, chat_approval=True, switches=()):
+    """Experiment switches never change the 0.2.0 text."""
     if route == "delegate":
-        return DELEGATE_INSTRUCTIONS
-    return INSTRUCTIONS if chat_approval else INSTRUCTIONS_020
+        return delegate_instructions(switches)
+    return rules.instructions(switches) if chat_approval else INSTRUCTIONS_020
 
 
 MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of the program that starts this "
@@ -1347,6 +1297,9 @@ class ChatCall(Call):
 
 class RowInput(Arguments):
     typed_rows_reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=20)] | None = None
+    # Stands for typed_rows_reason and own_function_reason. Either of those given beside it wins.
+    keep_reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=rules.KEEP_REASON[0],
+                                                  max_length=rules.KEEP_REASON[1])] | None = Field(None, exclude=True)
     rows: list[dict] | None = None
     rows_from: dict | None = None
     preview: bool = False
@@ -1895,7 +1848,7 @@ def input_contract(model, schema, *, frozen, chat):
     if model is Tools:
         fields["query"]["description"] += f" Cut after {QUERY_CHARS} characters. Exact names return the full row."
         fields["task"]["description"] += f" Cut after {SEARCH_TASK_CHARS} characters."
-        fields["names"]["description"] += " Omit kind to check tools, helpers and guides. " + GUIDE_ADVICE
+        fields["names"]["description"] += " Omit kind to check tools, helpers and guides. " + rules.text("geometry_guide")
         kind = fields["kind"]
         kind.pop("default", None)
         kind["enum"] += [k[:-1] for k in kind["enum"] if k != "all"]
@@ -2225,20 +2178,7 @@ class MCPHost:
                              on_roots_list_changed=roots_changed)
 
     def instructions(self):
-        text = instructions_for(self.route, self.chat_approval)
-        if self.off_tables:
-            text = text.replace(LOOP_ADVICE, SINGLE_ADVICE).replace(TABLE_ADVICE + " ", "").replace(SOURCE_ADVICE, "")
-        elif "no-context" in self.ablation:
-            text = text.replace(SOURCE_ADVICE, "").replace(LOOP_ADVICE + " ", "").replace(TABLE_ADVICE, TABLE_FACTS)
-        if "no-row-checks" in self.ablation:
-            # Every table goes to the monitor. Only single built-in creating calls still skip review.
-            # Without the review claim the instructions stay under 2500 characters.
-            text = text.replace(TABLE_ADVICE, TABLE_ADVICE.replace(", no review.", "."))
-            single = BUILTIN_SKIP.replace("built-in creating tools", "single built-in creating calls")
-            text = text.replace(BUILTIN_SKIP, single)
-        if "no-context" in self.ablation:
-            text = text.replace(CLOSING, "Report the write results.").replace("See planning guide. ", "")
-        return text
+        return instructions_for(self.route, self.chat_approval, self.ablation)
 
     def _hide_tools(self, groups):
         requested = {name.strip().casefold(): name.strip() for group in groups for name in group.split(",")
@@ -2746,27 +2686,12 @@ class MCPHost:
             pack["text"] = ". ".join(["Creating tools take one element per harness_call in params", "Use harness_code if none fits",
                                       "Optional fields end with ?",
                                       *kept]) + "."
-        pack["guides"]["planning"] = self.planning_rules(pack["guides"]["planning"])
+        pack["guides"]["planning"] = self.planning_rules(short=True)
         self.guides_read.update(start_pack.read_guides(pack))
         return pack
 
-    def planning_rules(self, rules):
-        if "no-context" in self.ablation:
-            rules = [r for r in rules if "built and summary" not in r]
-        # Without tables their rules are wrong. Without context the source, loop and table advice goes too.
-        bare = self.off_tables or "no-context" in self.ablation
-        if "no-row-checks" in self.ablation and not self.off_tables:
-            # Built-in rows no longer spare builtin_left. The rest of that rule does not depend on tables.
-            rules = [r.replace(SPARE_SHORT, "Every write reply carries builtin_left,").replace(SPARE, "")
-                     for r in rules]
-        elif bare:
-            # Single built-in creating calls still do.
-            rules = [r.replace(SPARE, SPARE_SINGLE) for r in rules]
-        if bare:
-            return [r for r in rules if not TABLE_WORDS.search(r)]
-        if "no-row-checks" in self.ablation:
-            return [r.replace("no review", "monitor review") for r in rules]
-        return rules
+    def planning_rules(self, short=False):
+        return rules.lines("planning", self.ablation, short)
 
     def calls_form(self, result, supplied):
         """Without tables a refused calls batch keeps its expected shape. Its example reads instead of creating."""
@@ -2914,16 +2839,13 @@ class MCPHost:
                 schema["properties"]["kind"]["description"] += " List sources for rows_from. Use names for examples."
             description = " ".join(schema.pop("description").split())
             if self.chat_approval and model is Call:
-                if not self.off_tables and "no-context" not in self.ablation:
-                    description = CALL_TABLES + description
+                if tables := rules.join(("call_tables",), self.ablation):
+                    description = tables + " " + description
             if self.chat_approval and model is Code:
-                if self.off_tables:
-                    description = description.replace(REUSE_ADVICE, "")
+                if tables := rules.join(rules.CODE_TABLES, self.ablation):
+                    description = tables + " " + description
                 else:
-                    advice = TABLE_FACTS if "no-context" in self.ablation else TABLE_ADVICE
-                    if "no-row-checks" in self.ablation:
-                        advice = advice.replace("no review", "monitor review")
-                    description = advice + " " + description
+                    description = description.replace(REUSE_ADVICE, "")
                 description = description.replace("Every parameter needs a default.", "Only run-once parameters need defaults.")
             if model is Call and not self.chat_approval:
                 description = description.replace("(up to 50)", "(up to 20)")
@@ -2932,13 +2854,13 @@ class MCPHost:
             if model is Code and not frozen:
                 schema["properties"]["code"]["description"] += " " + CODE_SIZE_ADVICE
                 description = " ".join((CODE_SIZE_ADVICE, description, HELPER_DESCRIPTION, HELPER_NAMES,
-                                        CODE_DEFAULTS, GUIDE_ADVICE))
+                                        CODE_DEFAULTS, rules.text("geometry_guide")))
             elif model is Code:
                 description = description.replace(REUSE_ADVICE, SAVE_ADVICE_020)
             if model is Tools and not frozen:
                 subject = "task or needs" if self.chat_approval else "task"
                 description = description.replace("No model is asked", f"Only {subject} may ask a configured monitor")
-                description = CODE_SIZE_ADVICE + " " + description + " " + GUIDE_ADVICE
+                description = CODE_SIZE_ADVICE + " " + description + " " + rules.text("geometry_guide")
             if model is Dialog and ctx.lifespan_context.mode.name == "ask":
                 schema["properties"]["choice"] = {"type": "integer", "title": "Choice",
                                                   "description": "Enabled choice index."}
@@ -3247,7 +3169,10 @@ class MCPHost:
                         count_by={**NAMES, "maxItems": 3, "description": "Group rows by source or mapped tool fields."},
                         rows_ticket={"type": "string", "description": "Use the previewed rows with the same rows_from."},
                         typed_rows_reason={"type": "string", "minLength": 20, "description":
-                            "Explain why to run typed rows instead of the suggested source."})
+                            "Explain why to run typed rows instead of the suggested source."},
+                        keep_reason={"type": "string", "minLength": rules.KEEP_REASON[0], "maxLength": rules.KEEP_REASON[1],
+                            "description": "After use_source, use_levels or use_builtin: why to keep these typed rows or "
+                                           "this function. Replaces typed_rows_reason and own_function_reason."})
                     if model is Code:
                         schema["properties"]["verify_anyway"] = {"type": "boolean", "description":
                             "Run a counting probe even when built already covers its categories."}
@@ -3483,9 +3408,12 @@ class MCPHost:
                     if call.review_waited_s is not None:
                         result["review_waited_s"] = round(call.review_waited_s, 3)
                     if call.wrote and state.mode.name == "unattended" and not self.stages_off("stage_next"):
-                        result["stage_next"] = self.stage_view(state)["next"]
-                        if progress.stage_note:
-                            result["stage_note"] = progress.stage_note
+                        view = self.stage_view(state)
+                        # Without a plan the harness cannot know that nothing else follows this write.
+                        ended = view["next"] == "closing" and self.stage_record(state).plan is None
+                        result["stage_next"] = None if ended else view["next"]
+                        if progress.stage_note and progress.stage_note[0] in (*view["done"], *view["open"], None):
+                            result["stage_note"] = progress.stage_note[1]
                     try:
                         # A client can disconnect immediately on collection. Record an async write before
                         # waking its waiter. The first collection supplies its final wire size at close.
@@ -3808,9 +3736,16 @@ class MCPHost:
             if element_form and (model not in (Call, Code) or prepare):
                 raise ApiError(422, "invalid_args", "Use rows or rows_from on a write without expect, prepare or probe.")
             supplied_args = normalize_arguments(model, supplied_args, self.h.ports.revit, ignored)
-            if element_form and state.mode.name == "unattended" and "typed_rows_reason" in supplied_args:
+            # Nothing refuses a typed table where rules.py only hints, so its reason has no use there.
+            typed_refused = any(rules.refuses(rule, state.mode.name == "unattended") for rule in ("use_source", "use_levels"))
+            typed_reason = typed_refused and "rows" in supplied_args
+            if element_form and not typed_refused and "typed_rows_reason" in supplied_args:
                 del supplied_args["typed_rows_reason"]
                 ignored.append("typed_rows_reason")
+            if (self.chat_approval and model in (Call, Code, Probe) and "keep_reason" in supplied_args
+                    and not (element_form and (model is Code or typed_reason))):
+                del supplied_args["keep_reason"]
+                ignored.append("keep_reason")
             if self.chat_approval and model in (Call, Code, Probe):
                 supplied_args = chat_conveniences(model, supplied_args, normalized, source_descriptions)
             validator = model
@@ -3877,6 +3812,10 @@ class MCPHost:
                 if model is ChatConfirm and {"designer_reply", "designer_decision"}.intersection(params.arguments or {}):
                     raise ApiError(422, "invalid_args", detail) from None
                 raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
+            if isinstance(args, RowInput) and args.keep_reason:
+                for key, used in (("typed_rows_reason", typed_reason), ("own_function_reason", model is Code)):
+                    if used and getattr(args, key) is None:
+                        setattr(args, key, args.keep_reason)
             call_kind = "read" if isinstance(args, Probe) else None
             if model is Dialog:
                 if args.action == "status" and args.model_fields_set != {"action"}:
@@ -5186,10 +5125,13 @@ class MCPHost:
                         and not args.verify_anyway and not args.read_anyway and not args.uses
                         and not args.parameters
                         and not written_code.secret_in(args.model_dump(), self.h.ports.known_secrets())):
+                    conn = ctx.lifespan_context
                     if (await asyncio.to_thread(closing.reads_only, args.code)
-                            and (summary := await self.current_summary(ctx.lifespan_context))):
+                            and (summary := await self.current_summary(conn))
+                            # Memory cannot answer for elements that no row check covered.
+                            and not await self.reads_unchecked(conn, args.code)):
                         return self.summary_answer(sid, summary)
-                    if answer := await self.closing_probe(ctx.lifespan_context, args.code):
+                    if answer := await self.closing_probe(conn, args.code):
                         return dict(session_id=sid, state="answered", usage=[], built=answer, notice="already_verified",
                                     text="These categories are in built. Set verify_anyway to run this probe.")
                 if not args.probe and not args.expect and not isinstance(args, ChatRun) and await self.wide_scope(ctx, 1):
@@ -5380,18 +5322,15 @@ class MCPHost:
                     exc.payload.pop(key, None)
             elif result["code"] == "use_levels":
                 result.update({k: exc.payload.pop(k) for k in ("rows", "rows_from") if k in exc.payload})
-                result["next"] = ("Replace rows with rows_from: one storey's rows as a table crossed with levels. "
-                                  "Or explain in typed_rows_reason (20+ characters) why each storey is typed.")
+                result["next"] = rules.text("use_levels")
             elif result["code"] == "use_source":
                 result.update({k: exc.payload.pop(k) for k in ("rows", "rows_from") if k in exc.payload})
-                result["next"] = "Replace rows with rows_from, or explain the exception in typed_rows_reason (20+ characters)."
+                result["next"] = rules.text("use_source")
                 if not isinstance(result.get("rows_from"), dict) or "cross" not in result["rows_from"]:
                     result["next"] += " " + row_forms.EVERY_STOREY
             elif result["code"] == "use_rows":
                 result.update({k: v for k, v in exc.payload.items() if k in ("tool", "call", "or_write", "next")})
             elif result["code"] == "use_builtin":
-                if isinstance(exc.payload.get("next"), str) and ablation.on("no-row-checks"):
-                    exc.payload["next"] = exc.payload["next"].replace(", no review.", ".")  # the monitor reviews it
                 result.update({k: v for k, v in exc.payload.items()
                                if k in ("tool", "call", "set", "unmapped", "missing", "notes", "next")})
             if isinstance(args, Code) and (added := result["errors"][0].pop("uses_added", None)):
@@ -5431,7 +5370,7 @@ class MCPHost:
                     hints.append(text)
             if args.probe and "built_checks" not in given and await self.built_by_tables(ctx.lifespan_context, args.code):
                 given.add("built_checks")
-                hints.append(BUILT_HINT)
+                hints.append(rules.text("built_hint"))
         if previous := self.asking.get().get("previous_failure"):
             result["previous_failure"] = previous[0] if len(previous) == 1 else previous
             if (any(not record.get("stale") for record in previous)
@@ -5574,6 +5513,12 @@ class MCPHost:
         if written and not ablation.skipped("no-context", "written_overview"):
             return self.redactor.clean(written)
 
+    async def reads_unchecked(self, state, code):
+        """Whether a probe reads what a tool without row checks built in the document of the last header read."""
+        latest = self.h.ports.writes.history.latest
+        history = latest and state.unattended.get(state.resolve_document(report_pair(latest)))
+        return bool(history) and await asyncio.to_thread(history.built.reads_unchecked, code)
+
     async def closing_probe(self, state, code):
         if ablation.on("no-row-checks") or not state.unattended or not (
                 wanted := await asyncio.to_thread(closing.categories, code)):
@@ -5584,7 +5529,8 @@ class MCPHost:
                 writes = self.h.ports.writes
                 if observation := await read_status(client, writes, state):
                     history = state.unattended.get(observation[1])
-                    if history and wanted <= history.built.categories():
+                    if (history and wanted <= history.built.categories()
+                            and not await self.reads_unchecked(state, code)):
                         return await history.built.report(client, writes.history.latest.document_id)
             except (ApiError, OSError):
                 pass
@@ -5781,14 +5727,14 @@ class MCPHost:
                     row.update(summary="Create elements with written code when no built-in creates the kind.")
                     row.pop("example", None)
                     if "rules" in row:
-                        row["rules"] = [SINGLE_ADVICE + " Return element IDs."]
+                        row["rules"] = [rules.text("single") + " Return element IDs."]
                 if tool.name == "code" and "rules" in row and "no-row-checks" in self.ablation:
                     # IsCreated still runs in the row loop. Verify bodies and the other checks do not.
                     row["rules"] = [rule.replace("The harness runs IsCreated and any verify body.",
                                                   "The harness runs IsCreated. The monitor reviews each table.")
                                     for rule in row["rules"]]
                 if tool.name == "planning" and "rules" in row:
-                    row["rules"] = self.planning_rules(row["rules"])
+                    row["rules"] = self.planning_rules()
                 if mixed and isinstance(tool, helpers.Helper):
                     row["usage"] = "list in uses of harness_code"
                 return row
@@ -5896,7 +5842,7 @@ class MCPHost:
         if args.kind == "guides":
             text = "\n".join(f"{row['name']} - {row['summary']}" for row in rows) or "No matching guides."
         if any(r.get("kind") == "guide" and r["name"] == "reference-geometry" and "rules" not in r for r in rows):
-            text += "\n" + GUIDE_ADVICE
+            text += "\n" + rules.text("geometry_guide")
         if clamped and args.kind == "guides":
             text = clamped + ". " + text
         result = {"tools": rows, "total": len(installed), "matched": len(matched), "text": text, **extra}
@@ -7072,8 +7018,10 @@ class MCPHost:
             query = state.row_queries.get(rows.get("rows_guard"), {})
             source = (getattr(origin, "rows_from", None) or query.get("rows_from") or {}).get("source")
             note = stages.check(state, rows, spec.snapshot_document_state, self.h.ports.writes, source)
-            if note and (current := activity.get()) and current.progress:
-                current.progress.stage_note = note
+            planned, stage = self.stage_record(state).plan is not None, stages.KINDS.get(rows["category"])
+            if note and (planned or stage) and (current := activity.get()) and current.progress:
+                # Without a plan the reply gives it only if the stage is among those shown by then.
+                current.progress.stage_note = None if planned else stage, note
         eligible = careful == ELEMENT_WHY if rows else structured and approvable(careful)
         approved = box["tool_approved"] = self.tool_approval(spec) if not builtin and eligible else None
         tables = CREATING_BUILTINS | set(builtin_rows.HARNESS)

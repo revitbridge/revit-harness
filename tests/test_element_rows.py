@@ -44,6 +44,8 @@ class Rows(Model):
         self.fail = {}
         self.errors = {}
         self.missing = 0
+        self.opaque = False  # the function returns something else than its element
+        self.uncompared = 0  # rows on which the check of the kind found nothing to compare
         self.category = "OST_Walls"
         self.edit()
 
@@ -79,7 +81,10 @@ class Rows(Model):
         new = [[key, self.category, "element", None] for key in made[self.missing:]] + list(self.new)
         self.current.update({x[0]: x for x in [*new, *self.modified]})
         self.revit.outside_edit(added=[x[0] for x in new], modified=[x[0] for x in self.modified], deleted=self.deleted)
-        return self.revit.code_result(request["id"], dict(created=made, failed=failed, category=self.category))
+        result = dict(created=[] if self.opaque else made, failed=failed, category=None if self.opaque else self.category)
+        if "int compared = 0;" in code:
+            result["compared"] = 0 if self.opaque else len(made) - self.uncompared
+        return self.revit.code_result(request["id"], result)
 
 
 async def test_instance_set_is_reserved_and_reusable(server, revit):

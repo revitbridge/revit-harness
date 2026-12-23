@@ -339,7 +339,7 @@ class Call:
     repair_plan: list = field(default_factory=list)
     abandoned: bool = False
     write_started: float | None = None
-    stage_note: str | None = None
+    stage_note: tuple | None = None  # (stage it is about, or None to give it always, text)
 
     def accept(self, **ids):
         if self.handoff is None or self.accepted:
