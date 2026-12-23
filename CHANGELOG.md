@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
 ### Fixed
 
 - Under `REVIT_HARNESS_ABLATION=no-row-checks`, a table that the designer approved no longer alternates between
