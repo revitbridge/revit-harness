@@ -10,6 +10,10 @@ uv run revit-harness --version
 uv run revit-harness check --models models.example.yml --harness harness.example.yml
 ```
 
+`scripts/check_run_first_rows.py --model <open copy>` checks run-first row functions against real Revit
+with a stub monitor. `scripts/check_built_coverage.py --model <open copy>` compares the `checks` of each
+`harness_status.built` row with the row checks expected for that tool.
+
 The suite runs in parallel worker processes. Add `-n 0` to run one test in a single process.
 
 ## Rules for tests
@@ -98,6 +102,11 @@ The suite runs in parallel worker processes. Add `-n 0` to run one test in a sin
   helper reference. Use `harness_tools` with `kind: guides` and `names` to get
   rules and helper signatures. Track full reads in `harness_status.guides_read`.
   A guide may give one `short` form per rule for `start`. Full reads never include it.
+  `rules.py` is the only source of the sentences in the chat instructions, the `planning` guide, the tool
+  descriptions and the `next` of `use_source`, `use_levels`, `use_rows` and `use_builtin`. A guide takes its rules
+  and short forms from there with `rules_from: <group>` in place of `rules` and `short`. Never write a sentence
+  twice and never edit instruction text by replacement: a rule's tags say which experiment switches drop it.
+  The 0.2.0 texts are separate constants.
   Use the usual BM25 threshold on trigger phrases to add at most one guide
   to a writer's prompt. The short `defaults` guide has no triggers and is
   available only on request. Keep defaults there and point to them from
@@ -208,7 +217,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and are reviewed after a failure of this tool on this document or a careful rendering.
   Review careful code, excluded, hard-to-undo, single-use, unhealthy and hidden tools, personal
   approvals, batches and every card under `--review-every-call` as before.
-  Review a new function, `replaces`, a background rewrite and changed bytes, pins or version. A token-equal
+  Review a new function (a new row function under autonomy may run first, see run-first), `replaces`,
+  a background rewrite and changed bytes, pins or version. A token-equal
   parameterization carries the approval to the published bytes and reports `approval_carried`.
   Never approve by name alone. A monitor rejection, a table whose rows all fail, `run_differs_from_dry_run`
   or the designer's discard removes the record. Some failed rows do not. An unreadable or corrupt file
@@ -279,7 +289,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   probes, the question and `caller's answer (not verified)`. Allow at most
   five questions per connection in a sliding window of 20 executed cards.
   A second or over-limit ask without a blocking ground becomes approval
-  with the whole question as one additional note. Keep remaining doubts
+  with the whole question as one additional note, except on a high-risk card (`MCPHost.high_risk`:
+  an excluded or hard-to-undo tool, or code that deletes, calls by name or keeps running). That card
+  does not run: return `autonomy_unavailable` with the whole question in `monitor_question`, revoke approvals
+  as for an unavailable verdict and leave the card to the designer's own decision. A derived value or a
+  pending review alone is not high risk. Keep remaining doubts
   in `monitor_notes` in the result (unattended chat replies keep a count and the first note's first
   160 characters), ledger, review and autonomy histories and unattended report. Notes allow execution.
   An approve permits the exact card under the existing grant after
@@ -550,6 +564,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   A future recogniser must store primitives (grid positions, line segments, block positions) as a `table`
   for one designer review before deriving everything else through these sources and mappings.
   Accept Markdown or CSV text and UTF-8 CSV, TSV or JSON files under repeatable `mcp --data-dir` roots only.
+  A relative `table.path` is looked up in the `--data-dir` folders only, and its refusal names them.
   Keep cells as strings until numeric binding. Expose `_from` and `_to` for a whole cell matching
   `\s*(N)\s*(?:到|-)\s*(N)\s*` where N is `[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)`.
   Apply cross, exact one-match join, where, map and set, skip, then plus. Refuse empty sources with `no_rows`.
@@ -558,9 +573,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Preview counts, up to three count_by fields, end samples and skipped counts without review or writes.
   A row write reply carries `rows_sample` with the first and last row, so no preview is needed for the count.
   Unattended chat replies omit it for typed rows and previewed tickets, and omit the preview samples.
-  When a second named storey repeats the same table over the same source, add `next` advice once per tool
-  and source to cross the levels source in adjacent pairs. `use_source` without cross says the same.
-  This advice never refuses.
+  When a second named storey repeats the same table, add `next` advice once per tool and table, after the
+  write: name the two storeys written and give the cross for others with an empty `storeys` list, so that
+  sent as shown it writes nothing. Give none when the tops are not the next level. `use_source` without
+  cross says the same. This advice never refuses.
   Count the final rows by source or mapped tool fields, preferring tool fields for shared names.
   Count missing source values on plus rows as null and list both field sets for unknown names.
   Cache 16 tickets per connection. Bind the exact rows to the input, watcher, document and change sequence.
@@ -568,8 +584,14 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Limit guarded row writes to 128 rows per callback.
   Count typed rows per tool, connection and document across calls, so tables of 12, 16 and 16 rows add up.
   In unattended mode, run typed rows as supplied. Never read primitives or levels to find a replacement
-  for a typed table or preview. Report `typed_rows_reason` in `ignored`. Above 20 rows, build `rows_typed`
-  from the supplied fields. Use the existing cross-level advice when a table repeats on another storey.
+  for a typed table or preview. Report `typed_rows_reason`, and `keep_reason` where no other rule uses it, in
+  `ignored`. Above 20 rows, build `rows_typed`
+  from the supplied fields. Name the tool and the table form in it, so one tool's notice does not hide
+  another's. Use the existing cross-level advice when a table repeats on another storey.
+  `level` in `rules.py` says per mode whether `use_source`, `use_levels`, `use_rows` and `use_builtin` refuse or
+  only hint, and enforcement reads it. `use_rows` has no reason field.
+  With chat approval, `keep_reason` (30 to 500 trimmed characters) stands for both `typed_rows_reason` and
+  `own_function_reason` and is recorded under those names. Either of these given beside it wins.
   Only in ask mode, above 20 typed rows, try sources unless typed_rows_reason has 20 trimmed characters or more.
   Keep that reason on the report row. Cache each bounded primitive read per connection, watcher, document and
   change sequence for eight documents, sharing grids and line kinds and keying regions by level.
@@ -595,8 +617,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Then, in what is left of the same 500 ms and under the same rules, `repeated_storeys.py` groups the typed rows
   by their level fields. When two or more groups are equal without them (same count, values in any order, numbers
   within 1 mm), return 422 `use_levels` before execution with the count and rows_from: one group as a `table` in
-  CSV text, cross with the `levels` source naming those levels (adjacent pairs when each top level is the next named
-  level, else the top as a value or a lookup on level), the map, set values every row shares as constants and the
+  CSV text, cross with the `levels` source naming those levels (`storeys` with `pairs: true` when each top level is the project's
+  next level, never `names` together with `storeys`, else the top as a value or a lookup on level), the map, set values every row shares as constants and the
   other groups through plus. The largest family of equal groups wins. A field equal only up to its level takes
   exactly one of two patterns and no other: concat of text with the level's name or `level_number` in front or
   behind (marks F2-01 / F3-01, room numbers "201" / "301"), or add of one constant to `level_number`.
@@ -619,12 +641,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Review every table whose code may delete, call indirectly or keep running. Store no approval for it.
   For new or replaced row functions, record approval only after a done result and successful publication,
   using the published file's digest.
+  When a new row function runs before its review, hold publication until the monitor approves it.
+  Until then serve a `harness_call` by its name, or the same code again, from connection memory and share
+  that one review. A call that needs the function saved, such as another function calling it, waits for
+  the verdict. Never save after a rejection, an unavailable review or a dry-run mismatch.
   Built-in tables bypass review and the built-in skip limit. Fixed checks alone decide the result.
   Before compiling or reviewing a `harness_code` row function, return 422 `use_builtin` when `builtin_rows`
   finds from the creation call one kind in `BUILTIN_FOR` and nothing in `cannot` that the built-in cannot take.
   Reply with the built-in's typed fields and units, a filled call mapping parameters to fields by name, the
   per-row `set` and the words "this built-in takes the same rows". Run nothing.
   `own_function_reason` (30 characters or more) proceeds and stays on the report row and in the monitor brief.
+  When Revit keeps a value set on a type only as the default of new instances, the reply says so in `notices`, because the type reads back empty.
   `ensure_material`, `ensure_family_type` and `ensure_layered_type` are harness row tools with fixed code
   and verifiers, listed and reserved with the built-ins. A row naming an existing element is listed under `existing`.
   With chat approval, a plain `harness_tools` list starts with one `creating` line per creating tool.
@@ -908,7 +935,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   behind waiting reviews, including slot wait. On failure or malformed output,
   return lexical results with `judged: false` on undecided needs. Omit tools excluded
   in the current mode and mark pending saves `state: "saving"`.
-  Return a tool name and parameter names or `missing: true` for each need in order.
+  Return a tool name and parameter names or `missing: true` for each need in order. Without a monitor
+  judgement a need with no ASCII letter or digit gets only `judged: false`.
+  A single match by words is clear only when it shares two words without a digit.
+  Rank lists, `needs`, `task` and `nearest_tools` over one pool (`packs.listed_tools`), which includes the
+  `ensure_*` row tools when they are offered.
   For `task`, send the
   healthy brief catalogue, using the top 80 by lexical rank when it exceeds
   40,000 characters. Return up to three installed picks in full with
@@ -921,8 +952,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   brief helpers. Show the counts. An unqualified helper list shows all
   summaries.
   For word queries rank eligible packs with BM25 over
-  English words, CJK characters and bigrams. Require half the distinct terms,
-  skip single-use packs and count unhealthy and `not_for` exclusions. Offer
+  English words, CJK characters and bigrams. In tool search join plurals and
+  require half the distinct terms, not counting terms with a digit. In the duplicate guard and for guides
+  keep plurals apart and count every term. Skip single-use packs and count unhealthy and `not_for` exclusions. Offer
   `detail: brief` for scanning and suggest it above 20,000 JSON characters.
   On `none_fit`, give up to three brief `nearest` alternatives for `considered`.
 - Keep `harness_code` tool and parameter descriptions in English. Require at
@@ -998,9 +1030,29 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   installed file digest and final rows in order after mapping (`repeat_builds.py`). Keep the last 50 keys per
   connection with the reply, evidence ID, created IDs, document and change sequence after the write.
   Answer the same key with the earlier reply, `already_ran: true` and the first `evidence_id`, sending nothing,
-  when one guarded presence read finds every sampled ID on that document. Above 2,000 distinct created IDs,
-  check the first and last 1,000 and report how many were checked out of the total. Run normally
-  when a sampled element was deleted, presence is unknown or another document is open. `run_again: true` forces a run.
+  when the change journal proves every created ID unchanged since the call's first write (built-in creating
+  tools only). Run normally on a proven change or deletion. Without proof, for tables of saved and `ensure_*`
+  tools and under `no-row-checks`, use one guarded presence read: above 2,000 distinct created IDs check the
+  first and last 1,000 and report how many were checked out of the total, and run normally when a sampled
+  element was deleted, presence is unknown or another document is open. Do not remember a call that left
+  rows out. `run_again: true` forces a run.
+  Record every row written in `written_elements.py`, one record per row including equal rows, with IDs and a
+  status: `written`, `existing`, `failed`, `changed` or `removed`. The key is the tool and the digest of its
+  resolved values. Leave a row out only for a built-in creating tool sent as a table or a single `params` call,
+  and only when `change_evidence.py` holds an unbroken journal chain for (`watch_id`, `document_id`) since its
+  write in which no entry deleted or modified its IDs. One modification is harmless: a creating write of this
+  connection by a guarded built-in creating tool, recognised by an ID it returned in the entry's `added` list.
+  Any other entry counts, including the model's own moves and parameter edits. Treat every truncated entry as
+  a gap. Never compare element facts for this. `changed` and `removed` are final: write the row and let Revit
+  and the fixed checks decide. Without the journal, after a gap or a failed read, run the call unguarded and
+  never refuse. Make at most one guard read per call, one state and one journal request within one second.
+  The record never leaves out rows of user tools or `harness_code`. `ensure_*` tools report existing names
+  themselves. `run_again: true` skips the check on every call form. A row that names another element
+  (`wall_id`, `reference_id`) is left out only when that element is unchanged by the same rule. In a `calls`
+  batch decide again before each group once an entry was sent, without another read. When a row is written
+  although an equal record is `changed`, say so in `notices` (in `text` for a preview) with the row indexes
+  and ids, five of each then a count. The designer is not expected to edit the
+  model while the model works: do not add checks for concurrent hand edits.
   A first run with failed rows answers `partial` with those rows and says to send only them. A card's key
   waits for its confirmation, and a second confirmation stays refused. A run that created nothing, such as
   `ensure_*` rows that all existed, is not remembered and gives its own `existing` answer again.
@@ -1085,7 +1137,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Show up to 20 outstanding calls in `in_flight` with tool, session ID
   when known, stage and elapsed milliseconds.
   With chat approval expose `harness_state` from connection memory only.
-  Outside the progress budget, show up to 50 open `repairs` immediately, including asynchronous writes, and count `repairs_more`.
+  Its `elements` argument answers from memory without a Revit read: counts per level and type, the IDs of one
+  level, type or place, or all IDs of one row with `ids_of`. `as_of` is the change number it is current to.
+  Refuse it together with `since`, `wait_s` or `plan`. A row that was left out closes no repair: only the
+  repairs a call names and those matched by rows it wrote close.
+  Outside the progress budget, `harness_state` gives `repairs_open` and the open repairs, including asynchronous writes, grouped by tool, check and error within 1,500 characters; `repairs_more` counts further groups. `repairs: {group, offset}` returns every row of a group with its id, values and full error in pages of 3,000 characters.
+  An unattended reply for a card that has run never offers `harness_confirm`.
   Close named items on a successful write on that connection or use `abandon` with at least 20 characters of reason.
   A successful write on the same connection and document also closes an open failed-row repair with the same
   creation category and identity, across tools: the name for grids, levels, views, sheets and materials, otherwise
@@ -1097,7 +1154,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   The chat instructions say to read `harness_state.repairs` only when a reply shows `repairs_open` above 0.
   Each reply of a call that reached the write stage also carries `repairs_open`, `grant_left`,
   `builtin_left` and `pending_tools` (a count).
-  Limit progress to 3,000 JSON characters, prioritizing the first 20 open
+  Limit progress to 3,000 JSON characters, element counts included, prioritizing the first 20 open
   calls, recently changed tools and the latest 20 of 50 completion summaries.
   Limit progress rows to names, progress, counts, verdicts and identifiers.
   Tool suggestions include descriptions and parameters, using parameter names alone when space is tight.
@@ -1236,14 +1293,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   common English names are resolved), one line per source with arguments and fields, healthy visible saved user tools
   with description, parameter names and `approved: true` under a recorded approval, the planning and
   defaults rules in short form, the other guide names and three filled calls (in ask mode the second types one storey as a
-  `table` crossed with levels). It says unattended synchronous writes need no `harness_state` polling. Cut saved tools, then sources,
+  `table` crossed with levels). It says unattended synchronous writes need no `harness_state` polling and that a plan gives next calls. Cut saved tools, then sources,
   then creating tools, with `<list>_more` and `<list>_page`. Count both guides in `guides_read`.
   The mode question says so in `next`.
 - In unattended chat, `harness_mode` and `harness_state` accept a replacement `plan` of stages or kinds with optional
-  counts. Skip omitted stages. Without a plan use all of `guides/stages.yaml`. Keep the plan, progress and guarded
+  counts. Skip omitted stages. Without a plan use the stages of `guides/stages.yaml` that have a count above
+  zero, a failed table or an open repair, and `closing`. Keep the plan, progress and guarded
   repeat keys in the host's document report memory across connections. Use existing summary, built and repair
   evidence only. Show `harness_state.stages` within 600 characters and `stage_next` on change.
+  Without a plan never send `stage_next: "closing"`: more tables may follow.
   Report missing prerequisites, including a current complete observation of zero walls, in `stage_note`.
+  Without a plan give it only for a stage that is shown.
   Let the wall lookup at placement time report `no_host` per row.
 - In unattended chat, keep the newest 5,000 creating observations in `harness/experience.jsonl` without caller
   names, IDs or values. Count each clean shape once per connection at close. After two clean connections prefer
@@ -1312,6 +1372,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Exclude derived writes, personal approvals, batches, replacements, excluded or hard-to-undo
   tools, careful code, open questions, retries and the twentieth template call.
   Allow run-once code without `expect` to run before review when the dry run shows no deletion.
+  Allow a new row function without `expect` too, in unattended mode only, when its table is one program
+  without `derived` values. Measure that exact program.
   Otherwise require `expect` without deletions. Require no previous failure on this document, no adverse
   review of the code on this connection and fewer than three unfinished
   reviews of it. Match run-once code by `run_once_<digest>` and user tools by name.
@@ -1319,7 +1381,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `features.document_changes: true` and a valid `get_document_state` header
   for the card's document, or review first with `no_change_journal`. Measure the guarded
   card with `dry_run_code` and ledger action `review_dry_run`. Require success,
-  confirmed rollback, exact declared deltas and no deletions. Allow modifications,
+  confirmed rollback, exact declared deltas and no deletions. In a row table allow deletions that a
+  complete marks baseline proves internal. Allow modifications,
   unchanged counts and extra non-model dependants. With `expect` but no category breakdown
   require the total added to equal the sum of expected additions. Review first on
   unexpected model additions (`unexpected_additions`) or a dry-run exception (`dry_run_failed`).
@@ -1344,6 +1407,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   A rejection, unavailable or failed review, unreviewed expiry or cancellation
   of a started review blocks run-first only for the same code identity for the rest of the connection.
   Leave the write in place.
+  A row table that changed nothing is not reviewed: report `review_state: "not_reviewed"` and save nothing.
   Diagnose each unapproved run with its tool, evidence ID and ground.
   At shutdown mark unfinished reviews `unreviewed`, including those starting
   during shutdown, and allow one second for pending `after_review` ledger rows.
@@ -1387,9 +1451,16 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and `monitor_notes`. At task end call `harness_status` with `report: 'full'` and show the designer `unattended_report`.
   Brief and full chat status include built for this connection and document, grouped by function or tool with requested and
   successful rows, zero-based failed indices, five checks, created and present counts and category totals.
+  Each row's `checks` names the row checks (`created`, `verify`, `offsets`, `sill`) that ran on every successful row
+  of every write with `ok` above 0 under that name (`element_rows.fixed_checks`). Name `offsets` or `sill` only when the
+  program's own `compared` count, which never leaves the harness, equals the successful rows: an unconnected top, a missing
+  parameter or a value given in `set` compares nothing. Fewer returned ids than successful rows, and single calls, give an empty list.
   Check up to 5,000 distinct IDs in one guarded read (180 ms callback, one second overall), returning null for unknown presence.
   In unattended mode run requested read batches and probes, even with a current summary or covered categories.
   In ask mode return built with already_verified instead of running a covered counting or listing probe unless verify_anyway is true.
+  Neither this nor `in_summary` answers a probe that reads a category or an element id of a tool whose `checks` are empty
+  or only `created` (`Built.reads_unchecked`), because the closing rule asks for that read. While such a tool exists, a
+  probe by a class outside `built.CLASSES` also runs. Read batches keep `in_summary`.
   Require return and document collectors filtered by literal built-in category, a braced foreach over a literal category
   array or a class in built.CLASSES, all covered by built. Check interpolation expressions too.
   Allow only the calls and members in built.METHODS and built.MEMBERS for collection, loops, lists and strings,
@@ -1413,9 +1484,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   processes and calls by name run normally. `read_anyway` or `verify_anyway` runs it.
   A `harness_code` probe that `built.reads_only` accepts, whose collectors all select a literal category or a
   class in `built.CLASSES` and that reads by id only `GetElement(x.LevelId)` or `GetElement(x.GetTypeId())`,
-  gets a `hint` once per connection when fixed-check tables (not single calls) of this connection created every
-  category it reads on the open document: "These elements passed the fixed row checks (level, top level,
-  offsets, host). harness_status built and summary list them." Read the document header only after that local
+  gets a `hint` once per connection when tables (not single calls) of this connection whose program ran more
+  than IsCreated (`element_source.fixed_checks`) created every category it reads on the open document: "These
+  elements passed their row checks; harness_status built lists which." Read the document header only after that local
   check passes. Never refuse for it (task book 32 N4).
   Scope runs, summaries, derived counts, review problems and all four histories to the open document
   plus unidentified actions. Identify an open document by the pair (`watch_id`, `document_id`).
@@ -1462,13 +1533,18 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and the 0.2.0 protocol are unchanged, and the stored result keeps every field for `harness_result` and the ledger.
   Budgets in wire characters: a table write reply (`harness_call`, `harness_code`, `harness_confirm`,
   `harness_result`) 900 without failures plus 300 per failed row for up to five (then `failed_more`); an error 900;
+  failed rows with the same check and error are one entry of `failed` with `count` and `indexes`, and `failed_more` counts the rows of further errors;
   a plain `harness_tools` list 4,000; a `names` call 4,000 per name; `report: 'full'` 12,000 with each section
   at most 2,000. `tests/test_reply_budgets.py` measures each kind on one fake run.
   A write reply keeps state, text, rows, ok, counts, ids (first four, last four and `ids_total` above eight),
   failed, notices, `rows_sample` (not for typed rows or a previewed ticket), the five checks as `row_checks`,
   monitor, evidence_id, state_seq, the four gates, every safety field (`derived_unreviewed`, `previous_failure`,
   `review_state`, `already_ran`, `normalized`, `retried`, `repeat`, hints and warnings) and `next` only when it
-  differs from the previous write tool reply's. Each `rows_typed` note shows once per connection.
+  differs from the previous write tool reply's. Each `rows_typed` note names its tool and shows once
+  per connection. Cut `existing` to five entries with `existing_more` only when every entry
+  has an id (rows this session wrote earlier). Keep a list with an `ensure_*` entry whole. When a write reply
+  with a notice and left-out rows exceeds its budget, hold the task-end reminder for a later reply, then list
+  fewer `existing` entries and raise `existing_more`.
   `usage` stays as an empty list because the schema requires it. Moved to the ledger,
   histories, trace and report: `autonomy_policy`, `mode_by`, `autonomous`, `monitor_reason`, `seconds`,
   `review_waited_s`, `monitor_notes` (a count and the first note's first 160 characters stay), usage, `classes`

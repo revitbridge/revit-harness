@@ -1,4 +1,5 @@
 """Task book 30 L5: fixed checks by kind after a user function's verifier, from instance parameters only."""
+from dataclasses import replace
 from pathlib import Path
 
 from revit_harness import element_source as source, typed_sources
@@ -44,3 +45,16 @@ def test_which_fields_and_kinds_are_checked():
     assert "FAMILY_TOP_LEVEL_PARAM" in source.kind_checks(found)  # the category is read from the body
     assert "set.ContainsKey(key.ToString())" in source.KIND_CHECK  # a value given in the row's set is its own check
     assert source.TOP_LEVEL == typed_sources.TOP
+
+
+def test_fixed_checks_are_named_from_the_generated_program():
+    level, sill = dict(name="topLevel", type="string"), dict(name="sillHeight", type="double")
+    verify = "return true;"
+    group = source.Method("place", [X], "return ids;", returns="List<Element>", category="OST_StructuralFraming")
+    cases = [(column(category="OST_StructuralFraming"), "", ["created"]), (group, "", ["created"]),
+             (column(category="OST_StructuralFraming"), verify, ["created", "verify"]),
+             (column(level), "", ["created", "offsets"]), (column(level), verify, ["created", "verify", "offsets"]),
+             (column(level, category="OST_Walls"), "", ["created", "offsets"]),
+             (column(sill, category="OST_Windows"), "", ["created", "sill"])]
+    for method, body, expected in cases:
+        assert source.fixed_checks(source.program(replace(method, verify=body), [dict(x=1)])) == expected, expected

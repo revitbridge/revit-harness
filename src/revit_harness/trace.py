@@ -287,6 +287,18 @@ class CallTrace(ports.MemoryCallLog):
                 "trimmed": 0,  # Retained for clients of the original status schema.
                 "median_ms": median(times) if times else 0, "max_ms": max(times, default=0)}
 
+    def record_ablation(self, rows):
+        if self.path:
+            now = datetime.now(timezone.utc).isoformat()
+            with self._record_lock:
+                try:
+                    with self.path.open("a", encoding="utf-8") as out:
+                        for row in rows:
+                            # Event rows carry the time they happened. The start row is written as it happens.
+                            self._write_row(out, {"time": now, **row, "route": self.route})
+                except OSError as exc:
+                    self._unwritten(exc)
+
     def record_phases(self, report):
         with self._record_lock:
             row = report.row()

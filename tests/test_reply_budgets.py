@@ -3,12 +3,13 @@ import json
 
 import pytest
 
-from revit_harness import reply_budgets
+from revit_harness import reply_budgets, row_forms
 from tests.test_autonomy import AUTO, unattended, unattended_card
 from tests.test_element_rows import LEVEL, ROWS, Rows
 from tests.test_grants_and_review import accepting
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, monitored, reply
+from tests.test_row_sources import Drawing
 from tests.test_write_code import call, compiling
 
 pytestmark = pytest.mark.anyio
@@ -76,9 +77,10 @@ async def test_each_reply_kind_stays_within_its_budget(monitored, model, revit, 
     generated, _ = replies["generated table"]
     assert len(generated["rows_sample"]) == 2  # rows the caller has not seen
     failed, _ = replies["call table, 7 failed"]
-    assert len(failed["failed"]) == 5 and failed["failed_more"] == 2 and failed["state"] == "partial"
+    group, = failed["failed"]
+    assert (group["index"], group["count"], group["indexes"]) == (0, 7, "0-6") and failed["state"] == "partial"
     code, _ = replies["code rows"]
-    assert code["monitor_reviewed"] is True and "monitor_reason" not in code and code["row_checks"]["verifier"] is False
+    assert (code["monitor"], code["review_state"]) == ("after", "pending") and "monitor_reason" not in code and code["row_checks"]["verifier"] is False
     result, _ = replies["result table"]
     assert "rows_sample" not in result and len(result["ids"]) == 6
     error, _ = replies["error"]
@@ -95,6 +97,39 @@ async def test_each_reply_kind_stays_within_its_budget(monitored, model, revit, 
     cut = report["runs_section"]
     assert cut["page"] == "history" and cut["count"] >= 5 and len(cut["newest"]) == 5
     assert all(isinstance(line, str) and len(line) <= 120 for line in cut["newest"])
+    built = [dict(name=f"{'tool' * 16}{i}", rows=12, ok=12, present=12, checks=checks, pad="x" * 500)
+             for i in range(3) for checks in ([], ["created", "verify", "offsets"])]
+    place = dict(rows=built)
+    reply_budgets.cut_sections([(place, "rows", "built", 6)])
+    lines = place["rows_section"]["newest"]
+    assert lines[0].endswith("... 12/12 present 12 checks created,verify,offsets") and lines[1].endswith("present 12 checks none")
+    assert len(json.dumps(place)) <= 2000
+
+
+@pytest.mark.parametrize("tool, count, first, before", [
+    ("create_beam", 12, "F1", 945), ("create_structural_column", 12, "F1", 945),
+    ("create_structural_column", 12, "Level 1 - Ground", 945), ("create_structural_column", 40, "F1", 891),
+    ("create_beam", 40, "Level 1 - Ground", 891), ("create_wall", 40, "F1", 879)])
+async def test_reuse_advice_and_typed_notice_fit_one_wire_reply(monitored, revit, tool, count, first, before):
+    """before: the same reply's length at 5f0c3a7. Over 900 it may not grow."""
+    doc = Drawing(revit)
+    doc.category = {"create_beam": "OST_StructuralFraming", "create_wall": "OST_Walls"}.get(tool, "OST_StructuralColumns")
+    names = [first, "F2" if first == "F1" else "Level 2 - Office", "Level 3 - Office"]
+    doc.levels = [dict(name=name, z=i * 10) for i, name in enumerate(names)]
+
+    def table(i):
+        shared = dict(level_name=names[i], **({} if tool == "create_wall" else {"type_name": doc.category + "-TypeA"}),
+                      **({} if tool == "create_beam" else {"top_level_name": names[i + 1]}))
+        return [dict(shared, **(dict(x=k * 6000, y=0) if tool == "create_structural_column" else dict(
+            start_x=0, start_y=k * 6000, end_x=6000, end_y=k * 6000))) for k in range(count)]
+    async with connect(monitored(), accepting([])) as client:
+        await unattended(client)
+        card = await call(client, "call", tool=tool, rows=table(0))
+        _, size = await measured(client, "confirm", **unattended_card(card), **AUTO)
+        assert size <= reply_budgets.WRITE
+        result, size = await measured(client, "call", tool=tool, rows=table(1))
+        assert row_forms.PER_STOREY in result["next"] and ("rows_typed" in result) == (count == 12)
+        assert size <= max(before, reply_budgets.WRITE), (size, result)
 
 
 async def test_ask_mode_replies_keep_every_field(server, revit):
@@ -158,3 +193,13 @@ def test_shaping_never_changes_the_stored_result():
     shaped = reply_budgets.shape("harness_call", error, memory, {})
     assert list(shaped["errors"][0]) == ["error", "field", "expected", "example"]
     assert shaped["errors_more"] == 1 and shaped["next"] == "Correct this."
+
+
+def test_a_try_each_reply_gives_its_failed_rows_once():
+    rows = [dict(index=i, row=f"wall {i}", error="No level." if i < 6 else f"bad {i}", check="exception") for i in range(12)]
+    stored = dict(state="answered", partial=True, failed=rows, execution=dict(
+        success=True, failed=rows, result=dict(created=[41], failed=rows)))
+    copy = json.loads(json.dumps(stored))
+    shaped = reply_budgets.shape("harness_code", stored, reply_budgets.Memory(), {})
+    assert stored == copy and shaped["execution"] == dict(success=True, result=dict(created=[41]))
+    assert shaped["failed"] == [dict(rows[0], count=6, indexes="0-5"), *rows[6:10]] and shaped["failed_more"] == 2

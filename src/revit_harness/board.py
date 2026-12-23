@@ -1,5 +1,6 @@
 """Connection-local public progress. All mutations run on the MCP event loop."""
 import asyncio
+import hashlib
 import json
 import math
 import secrets
@@ -8,8 +9,11 @@ from dataclasses import dataclass, field
 from itertools import count, islice
 from statistics import median
 
-from revit_harness import loop_results
+from pydantic import BaseModel, ConfigDict, Field
+
+from revit_harness import loop_results, reply_budgets
 from revit_harness.build import build_identity
+from revit_harness.cards import line_json, one_line
 from revit_harness.code_checks import change_counts
 from revit_harness.errors import ApiError
 from revit_harness.write_batch import execution_ok
@@ -33,6 +37,14 @@ ABANDON_EXAMPLE = {"abandon": ["<repair id>", "<repair id>"], "reason": "These g
 # A standalone abandon may carry these without a write.
 ABANDON_EXTRA = {"task", "context", "session_id", "wait", "after"}
 WRITE_KEYS = {"tool", "calls", "code"}
+REPAIRS_SHAPE = ('repairs: {} for every group of open repairs, {"group": "<group from harness_state>"} for its rows with '
+                 'ids and values; "offset" continues at next_offset. Send it alone.')
+
+
+class RepairLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    group: str | None = None
+    offset: int = Field(0, ge=0)
 
 
 def repair_groups():
@@ -87,6 +99,10 @@ def abandon_error():
     example = json.dumps(ABANDON_EXAMPLE)
     return ApiError(422, "invalid_args", f'{ABANDON_SHAPE} Example: {example} or {{"abandon": "{SUPERSEDED}"}}.',
                     expected=ABANDON_SHAPE, example=ABANDON_EXAMPLE)
+
+
+def short(row):
+    return row if isinstance(row, str) else "" if row is None else line_json(row)
 
 
 class Repairs:
@@ -178,15 +194,17 @@ class Repairs:
                 closed += 1
         return closed
 
-    def record(self, call, task, receipt, clean, document=None, rows=()):
+    def record(self, call, task, receipt, clean, document=None, rows=(), tool=None):
+        """tool: the tool of a row index, or None for a check of the whole write."""
+        named = tool or (lambda index: task)
         label = build_identity()["label"]
         kinds = {row["category"] for row in rows if row["category"]}
         failures = {row["index"]: row for row in rows if not row["ok"]}
         if summary := receipt.get("element_result"):
             for check in ("count_ok", "nothing_removed", "nothing_moved"):
-                if not summary[check]:
+                if summary.get(check) is False:
                     key = secrets.token_hex(10)
-                    item = clean(dict(id=key, build=label, call=call, task=task, index=None, row=None,
+                    item = clean(dict(id=key, build=label, call=call, tool=named(None), task=task, index=None, row=None,
                                       check=check, error=f"{check} failed",
                                       notices=summary.get("notices", []), moved=receipt.get("moved", []),
                                       removed=receipt.get("removed", [])))
@@ -202,7 +220,7 @@ class Repairs:
                         continue
                     row = dict(index=row["index"], row="", error=row["text"], check="warning", element_id=row["id"])
                 key = secrets.token_hex(10)
-                item = clean(dict(id=key, build=label, call=call, task=task, **{k: row[k] for k in
+                item = clean(dict(id=key, build=label, call=call, tool=named(row.get("index")), task=task, **{k: row[k] for k in
                                   ("index", "row", "error", "check", "element_id") if k in row}))
                 self.open[key] = item
                 self.history.append(item)
@@ -210,11 +228,47 @@ class Repairs:
                     category = failure["category"]
                     self.keys[key] = (document, category, identity(category, failure["row"]), self.serial)
 
+    def groups(self):
+        """The open items by tool, check and error text. The key stays the same while the group has items."""
+        found = {}
+        for item in self.open.values():
+            parts = [item.get("tool"), item.get("check"), item.get("error")]
+            key = hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()[:8]
+            found.setdefault(key, []).append(item)
+        return found
+
+    @staticmethod
+    def line(key, items):
+        first = items[0]
+        return dict(group=key, tool=first.get("tool"), check=first.get("check"), count=len(items),
+                    error=one_line(str(first.get("error")), reply_budgets.NOTE_CHARS),
+                    example=dict(id=first["id"], index=first.get("index"),
+                                 row=one_line(short(first.get("row")), reply_budgets.EXAMPLE_ROW)))
+
     def public(self):
-        result = {"repairs": list(islice(self.open.values(), HISTORY))}
-        if len(self.open) > HISTORY:
-            result["repairs_more"] = len(self.open) - HISTORY
-        return result
+        """Counts and one example per group, always. The rows of a group come on request."""
+        found = [self.line(key, items) for key, items in self.groups().items()]
+        cut = reply_budgets.page({}, "repairs", found, 0, reply_budgets.REPAIRS)
+        shown = cut["repairs"]
+        return dict(repairs_open=len(self.open), repairs=shown,
+                    **({"repairs_more": len(found) - len(shown)} if len(shown) < len(found) else {}))
+
+    def lookup(self, args):
+        """One page of every group, or of one group's items, with the full error on the first page."""
+        found = self.groups()
+        if args.group is None:
+            return reply_budgets.page({}, "groups", [self.line(*pair) for pair in found.items()], args.offset,
+                                      reply_budgets.REPAIRS_PAGE)
+        items = found.get(args.group, [])
+        head = dict(group=args.group)
+        if items:
+            head.update({k: items[0].get(k) for k in ("tool", "check") + (() if args.offset else ("error",))})
+        elif found:
+            head["open_groups"] = list(found)[:20]
+        # Named once in the head or only in the report. Another task or an extra field stays with its row.
+        rows = [{k: v for k, v in item.items() if k not in ("build", "tool", "check", "error")
+                 and not (k == "task" and v == item.get("tool"))} for item in items]
+        return reply_budgets.page(head, "rows", rows, args.offset, reply_budgets.REPAIRS_PAGE)
 
     def report(self):
         return [{"outcome": "open", **r} for r in self.history]
@@ -285,7 +339,7 @@ class Call:
     repair_plan: list = field(default_factory=list)
     abandoned: bool = False
     write_started: float | None = None
-    stage_note: str | None = None
+    stage_note: tuple | None = None  # (stage it is about, or None to give it always, text)
 
     def accept(self, **ids):
         if self.handoff is None or self.accepted:
@@ -337,7 +391,7 @@ def summary(call, result):
     entries = result.get("results") or []
     ok = execution_ok(receipt) if receipt else bool(entries) and all(
         e.get("status") == "done" or "ids" in e and "index" in e for e in entries)
-    if "rows_ok" in result:
+    if "rows_ok" in result or ("rows" in result and "ok" in result and result.get("verifier") is False):
         ok = result.get("state") == "done"
     if call.prepare:
         ok = result.get("prepared") is True
@@ -485,7 +539,8 @@ class Board:
     def record_change(self, change):
         self.tool_changes.append((self.changed(), change))
 
-    async def read(self, since, wait_s):
+    async def read(self, since, wait_s, written=None):
+        """written: gives the counts of the written elements, which share the progress budget."""
         target = self.seq if since is None else since
         if wait_s:
             try:
@@ -494,15 +549,17 @@ class Board:
                         await self.event.wait()
             except TimeoutError:
                 pass
-        # The 3,000-character progress budget must never truncate repair rows.
-        return {**self.snapshot(since or 0), **self.repairs.public()}
+        # The repairs have their own budget beside the 3,000 characters of progress. Every row is one lookup away.
+        return {**self.snapshot(since or 0, written() if written else None), **self.repairs.public()}
 
-    def snapshot(self, since):
+    def snapshot(self, since, elements=None):
         now = self.clock()
         active = list(islice((c for c in self.calls.values() if c.seq > since), 21))
         done = [row for seq, row in self.done if seq > since]
         reply = dict(seq=self.seq, mode=self.mode, calls=[c.public(now) for c in active[:20]],
                      done=[], tools=[], gates=self.gates, more=len(active) > 20 or len(done) > 20)
+        if elements:
+            reply["elements"] = elements
         # Reserve room for calls first. Even twenty very long names may not fit.
         while len(json.dumps(reply)) > LIMIT:
             reply["calls"].pop()

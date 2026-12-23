@@ -4,6 +4,7 @@ import json
 import re
 
 from revit_bridge.capabilities.template import CODE, STRING, Lexer, PLACEHOLDER_RE
+from revit_harness import ablation
 from revit_harness import code_literals, helpers
 
 
@@ -334,10 +335,15 @@ TOP_LEVEL = {"top", "toplevel", "nextlevel", "tolevel", "endlevel", "level2"}  #
 TOP_OFFSET, BASE_OFFSET, SILL = {"topoffset"}, {"baseoffset", "bottomoffset"}, {"sillheight", "sill"}
 TO_MM = {None: 1.0, "mm": 1.0, "m": 1000.0, "feet": 304.8}
 NUMBERS = ("double", "number", "float", "int", "integer")
-KIND_CHECK = """void KindCheck(Element element, Dictionary<string, object> set, BuiltInParameter key, double expectedMm) {
+VERIFY_CALL = "!Verify(row, element)"
+CREATED_CALL = re.compile(r"!IsCreated\(element\)|!group\.All\(IsCreated\)")  # CREATE_ONE and CREATE_GROUP
+SILL_KEY = "INSTANCE_SILL_HEIGHT_PARAM"
+KIND_CHECK = """int kindCompared;  // values compared on the current row
+void KindCheck(Element element, Dictionary<string, object> set, BuiltInParameter key, double expectedMm) {
     if (set != null && set.ContainsKey(key.ToString())) return;  // the row's set gives it and reads it back
     var p = element.get_Parameter(key);
     if (p == null || !p.HasValue || p.StorageType != StorageType.Double) return;
+    kindCompared++;
     double actual = p.AsDouble() * 304.8;
     if (Math.Abs(actual - expectedMm) > 0.01)
         throw new InvalidOperationException(key + " is " + Math.Round(actual, 2).ToString(System.Globalization.CultureInfo.InvariantCulture)
@@ -369,6 +375,21 @@ def _expected(param):
     return value if factor == 1.0 else f"{value} * {factor!r}"
 
 
+def fixed_checks(program):
+    """The checks that the program of a table holds for each element: ``created`` (IsCreated), ``verify`` (a
+    built-in's verifier or the caller's verify body), ``offsets`` and ``sill`` (the check of its kind, KINDS).
+    element_rows.fixed_checks leaves out those that skipped a row."""
+    kind = program if KIND_CHECK in program else ""
+    offsets = [_kind_call(key) for _, *keys in TOP_OF.values() for key in keys]
+    ran = {"created": CREATED_CALL.search(program), "verify": VERIFY_CALL in program,
+           "offsets": any(call in kind for call in offsets), "sill": _kind_call(SILL_KEY) in kind}
+    return [name for name, found in ran.items() if found]
+
+
+def _kind_call(key):
+    return f"KindCheck(element, row.Set, BuiltInParameter.{key}, "
+
+
 def kind_checks(method):
     """C# that fails a row whose created element disagrees with the row's offsets or sill, or ""."""
     if method.builtin:
@@ -377,7 +398,7 @@ def kind_checks(method):
     kind = KINDS.get(method.category or created_category(method.body, method.name) or "")
     if kind == "opening":
         sill = _field(method, SILL)
-        return f"KindCheck(element, row.Set, BuiltInParameter.INSTANCE_SILL_HEIGHT_PARAM, {_expected(sill)});" if sill else ""
+        return f"{_kind_call(SILL_KEY)}{_expected(sill)});" if sill else ""
     if kind not in TOP_OF:
         return ""
     if not any(normal(p["name"]).removesuffix("name") in TOP_LEVEL for p in method.parameters):
@@ -385,8 +406,8 @@ def kind_checks(method):
     top, base = _field(method, TOP_OFFSET), _field(method, BASE_OFFSET)
     has, top_key, base_key = TOP_OF[kind]
     return (f"if (HasTop(element, BuiltInParameter.{has})) {{\n"
-            f"                KindCheck(element, row.Set, BuiltInParameter.{top_key}, {_expected(top)});\n"
-            f"                KindCheck(element, row.Set, BuiltInParameter.{base_key}, {_expected(base)});\n"
+            f"                {_kind_call(top_key)}{_expected(top)});\n"
+            f"                {_kind_call(base_key)}{_expected(base)});\n"
             "            }")
 
 
@@ -524,7 +545,8 @@ string WritableNames(Element target) {
 """
 
 
-SET_VALUES = """void ApplyValues(Element target, Dictionary<string, object> values, bool verify) {
+SET_VALUES = """readonly Dictionary<string, List<long>> instanceDefaults = new Dictionary<string, List<long>>();
+void ApplyValues(Element target, Dictionary<string, object> values, bool verify) {
     foreach (var pair in values) {
         var key = pair.Key;
         try {
@@ -561,7 +583,15 @@ SET_VALUES = """void ApplyValues(Element target, Dictionary<string, object> valu
                 else found = MaterialByName(document, reference.Value);
                 if (found == null) throw new InvalidOperationException("No such " + reference.Key + ": " + reference.Value);
                 accepted = p.Set(found.Id);
-            } else throw new InvalidOperationException("Wrong value type.");
+                // Revit 2026: a type does not list a loadable family's instance parameter, takes a value for it as the
+                // default of new instances and always reads it back empty.
+                if (accepted && target is ElementType && !target.Parameters.Cast<Parameter>().Any(item => item.Id == p.Id)) {
+                    if (!instanceDefaults.ContainsKey(key)) instanceDefaults[key] = new List<long>();
+                    instanceDefaults[key].Add(target.Id.Value);
+                }
+            } else if (p.StorageType == StorageType.ElementId)
+                throw new InvalidOperationException("Wrong value type. Give {\\"material\\": name}, {\\"type\\": name} or {\\"level\\": name}.");
+            else throw new InvalidOperationException("Wrong value type.");
             if (!accepted) throw new InvalidOperationException(verify ? "Readback mismatch." : "Value refused.");
         } catch (Exception ex) {
             throw new InvalidOperationException(key + ": " + ex.Message, ex);
@@ -583,12 +613,13 @@ CREATE_GROUP = """group = MakeOne();
             check = "not_created";
             if (group.Count == 0 || !group.All(IsCreated)) throw new InvalidOperationException("Empty array.");
             element = group[0];"""
+LOOP_HEAD = """for (int index = 0; index < rows.Count; index++) {
+    var row = rows[index];
+"""
 LOOP = """var created = new List<long>();
 var failed = new List<object>();
 string category = null;
-for (int index = 0; index < rows.Count; index++) {
-    var row = rows[index];
-    // group
+""" + LOOP_HEAD + """    // group
     using (var transaction = new SubTransaction(document)) {
         if (transaction.Start() != TransactionStatus.Started) throw new InvalidOperationException("Cannot start row.");
         string check = "exception";
@@ -690,6 +721,7 @@ def frame(method, dependencies=(), *, settings=False):
         functions.append("""List<T> TypesIn<T>(BuiltInCategory category) where T : Element =>
     Memo((typeof(T), category), () => new FilteredElementCollector(document).OfClass(typeof(T)).OfCategory(category).Cast<T>().ToList());""")
     host = walls = verify = ""
+    record = "created.Add(element.Id.Value);"
     if method.hosted:
         walls = """var walls = new Dictionary<long, List<Wall>>();
 if (rows.Any(item => item.WallId == 0))
@@ -698,21 +730,32 @@ if (rows.Any(item => item.WallId == 0))
         host = HOST.replace("// distance", DISTANCE if method.name.endswith("_on_wall") else "")
         if method.name.endswith("_on_wall"):
             host += ON_WALL
-    if method.verify:
+    checking = not ablation.on("no-row-checks")
+    if method.verify and (checking or not method.builtin):
+        # Keep caller-supplied code in sandbox and compile checks even when the verifier is not run.
         methods += f"\nbool Verify({row} row, Element element) {{\n{method.verify}\n}}"
+    if checking and method.verify:
         verify = """check = "verify";
-            if (element == null || !Verify(row, element)) throw new InvalidOperationException("Verification failed.");"""
-    if checks := kind_checks(method):
+            if (element == null || %s) throw new InvalidOperationException("Verification failed.");""" % VERIFY_CALL
+    if checking and (checks := kind_checks(method)):
         functions.append(KIND_CHECK)
         verify += """
             check = "verify";
+            kindCompared = 0;
             if (element != null) %s""" % checks
+        # Every value of the check, or the row does not count as compared.
+        record += f"\n            if (kindCompared == {checks.count('KindCheck(')}) compared++;"
     loop = LOOP.replace("// host", host).replace("// create", CREATE_GROUP if multiple else CREATE_ONE)
     if method.existing:
         loop = loop.replace('{ "no_host", "ambiguous_host" }', '{ "no_host", "ambiguous_host", "exists" }')
     loop = loop.replace("// group", "List<Element> group = null;" if multiple else "")
-    loop = loop.replace("// record", "created.AddRange(group.Select(item => item.Id.Value));" if multiple
-                        else "created.Add(element.Id.Value);")
+    if multiple:
+        # How many of the ids belong to each row.
+        loop = loop.replace("// record", "created.AddRange(group.Select(item => item.Id.Value));\n            sizes.Add(group.Count);")
+        loop = "var sizes = new List<int>();\n" + loop.replace("failed, category };", "failed, category, sizes };")
+    loop = loop.replace("// record", record)
+    if "kindCompared" in record:
+        loop = "int compared = 0;\n" + loop.replace("failed, category };", "failed, category, compared };")
     apply = ""
     if settings:
         functions += [common_names(), FIND_PARAMETER, SET_VALUES]
@@ -722,9 +765,11 @@ if (rows.Any(item => item.WallId == 0))
                 check = "set";
                 %s
             }""" % setter
-        if method.verify:
+        if checking and method.verify:
             verify += "\n            if (row.Set != null) ApplyValues(element, row.Set, true);"
     loop = loop.replace("MakeOne()", method.title + "(" + args + ")").replace("// set", apply).replace("// verify", verify)
+    if settings and method.existing and method.category == "(types)":
+        loop = loop.replace("failed, category };", "failed, category, instanceDefaults };")
     # The add-in supplies the closing brace of Execute. Close it here and let that
     # brace close ElementRun instead. The guarded callback moves this fixed suffix
     # outside its own local function, so no type is ever declared inside a method.

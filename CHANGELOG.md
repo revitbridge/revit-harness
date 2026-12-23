@@ -2,6 +2,101 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
+### Changed
+
+- The `levels` source accepts `storeys` with `pairs: true`: each named storey is paired with the
+  project's next level. `names` still filters the levels before pairing, and the two cannot be combined.
+  A named top level is skipped as `no_next_level` and a name without a level as `unknown_storey`.
+- The unattended `start` answer says when to send a table, one cross for equal storeys, and `where` or
+  `skip` for a partial grid. Its table example names two storeys. Only a `rows_from` form from
+  experience replaces it. The `grid_intersections` entry shows an L-shaped plan.
+- When a second storey repeats a table, the reply names the two storeys as written and gives the
+  form for others with an empty list of names. Sent as shown it writes nothing. This comes once per
+  tool and table, after the write, and not when the tops are not the next level.
+- The connection records every row it writes with its element id and a status: `written`, `existing`,
+  `failed`, `removed`, or `changed` when the element was edited after the write. Equal rows have a record each.
+  `harness_state` shows the counts per category once something was written. Its new optional `elements`
+  argument gives counts per level and type, the ids of one level, type or place, or with `ids_of` all ids
+  of one row. It answers from memory without a Revit read. `as_of` is the change number it is current to.
+- A row of a built-in creating tool that this session already wrote is left out of a table or a single
+  `params` call, and reported under `existing` with its id. The add-in's change journal decides: every
+  change since the write must be known and none may have deleted or modified the element. Only a creating
+  write of this connection by a built-in creating tool may modify it, such as a later wall that joins. An
+  edit by the model itself, such as `move_elements`, counts. A changed or deleted element's row is written.
+  The same holds for the element that a row names by `wall_id` or `reference_id`. Where 0.3.0 answered
+  `already_ran` for a changed element, the row is now written and can duplicate it. The reply and the
+  preview then name the element under `notices` or in `text`.
+  Without the journal, after a gap in it or a failed read, the call runs as before.
+  The record never leaves out rows of saved tools and of `harness_code`. A whole table sent again to a
+  saved tool can still be answered with `already_ran`, as before, by a presence read.
+  `REVIT_HARNESS_ABLATION=no-row-checks` turns the check off.
+- `run_again: true` skips this check. It is accepted on `harness_code` and on a `calls` batch too.
+- A repeated call to a built-in creating tool is answered from memory when the journal proves every
+  element it made is unchanged. A proven change or deletion runs it again. Without proof the presence
+  read decides as before.
+  A call that left rows out is not remembered.
+- A row that was left out closes no repair. Only the repairs a call names and those of rows it wrote close.
+- `harness_state` refuses `elements` together with `since`, `wait_s` or `plan`.
+- `scripts/check_written_elements.py` checks this record against real Revit.
+- A monitor question that stays open no longer releases a high-risk card. When the second review still asks,
+  or the question allowance is used up, a card that deletes, may delete, keeps running or is hard to undo
+  returns `autonomy_unavailable` with the whole question. Other cards still run with the question as a note.
+- `harness_tools` lists, `needs`, `task` picks and `nearest_tools` choose from one pool that includes
+  `ensure_material`, `ensure_family_type` and `ensure_layered_type`.
+- Tool search treats plural and singular as one word and does not require numbers, sizes and level marks to match.
+- A need without any English word is `judged: false` instead of `missing: true` when no monitor judged it.
+  A tool that shares only one word with a need is no longer a settled answer.
+- The hint that elements passed the fixed row checks comes only for tables whose program checked each
+  element. A table of a saved function without `verify`, such as beams, no longer counts.
+- The planning guide says to poll `harness_state` only after `wait: false`. The `harness_code` description says
+  that code without rows runs once and is not saved as a tool.
+- The examples of row sources and of the `code` guide use neutral names.
+- `REVIT_HARNESS_ABLATION=no-tables` now removes only tables. Built-in creating tools stay listed and take
+  one element per call in `params`. `no-context` now also removes the advice about sources, loops and tables from
+  the instructions, tool descriptions and `planning` guide, while tables keep working. Both switches changed meaning, so
+  runs made with them before this change cannot be pooled with later runs.
+- `harness_state.repairs` groups the open failed rows by tool, check and error text: the count and one example per
+  group within 1,500 characters. The new argument `repairs: {"group": ...}` gives every row of a group with its id,
+  values and the full error in pages of 3,000 characters, and `repairs: {}` lists every group.
+  `repairs_open` is on every board reply, and `repairs_more` counts groups. The list held up to 50 full rows before.
+- In unattended replies, failed rows with the same check and error are one entry of `failed` with `count` and
+  `indexes`. `failed_more` counts the rows of further errors. A `TryEach` reply gives its failed rows once.
+- A refused `table.path` names the folders of `--data-dir`, or says that none is allowed and to use `table.text`.
+  A relative path is looked up in those folders, not in the server's working folder.
+- `ensure_family_type` reports in `notices` when Revit keeps a material as the default of new instances. The type
+  itself then reads back empty. The refusals of a material by its bare name and of `{material: name}` beside `map`
+  give the accepted form.
+- An unattended reply no longer offers `harness_confirm` for a card that has run.
+- `rows_typed` names the tool and the table form, so one tool's notice no longer hides another's.
+  `REVIT_HARNESS_ABLATION=no-context` removes it.
+- In unattended mode a new row function of `harness_code` runs before its monitor review when its
+  dry run is short and deletes nothing but Revit's internal elements. The reply has `monitor: "after"` and
+  `review_state: "pending"`. The function is saved only when the monitor approves it. Until then a
+  `harness_call` by its name, or the same code again, runs at once too and shares that review.
+  A call that needs it saved, such as another function calling it, waits. A rejection leaves the rows in the model,
+  lists them under `ran_before_review` and saves nothing. A table that changed nothing is not reviewed
+  (`review_state: "not_reviewed"`). Careful code, `replaces`, batches, `derived` values and code already
+  rejected are still reviewed first. `--review-first` turns this off.
+- `scripts/check_run_first_rows.py` checks this against real Revit with a stub monitor.
+- Each row of `harness_status.built` has the new field `checks`: the row checks that ran on every successful row
+  under that tool's name, from `created`, `verify`, `offsets` and `sill`. `offsets` and `sill` count only when a value
+  was compared, so not for a wall without a top level. It is empty for tools used in single calls and for functions
+  that do not return their element. In ask mode a probe of such unchecked elements, or of those only checked as
+  `created`, now runs instead of being answered with `in_summary` or `already_verified`. The closing rule now asks for one targeted read-back of tools whose `checks` are
+  empty or only `created`, and for no other read. `scripts/check_built_coverage.py` checks the field against real Revit.
+- `harness_call` and `harness_code` accept `keep_reason` (30 to 500 characters) with chat approval. It answers
+  `use_source`, `use_levels` and `use_builtin` in one field. `typed_rows_reason` and `own_function_reason` still
+  work and win when given beside it. Where no refusal uses it, the reply lists it under `ignored`.
+- The sentences of the chat instructions, the `planning` guide, tool descriptions and those refusals come from
+  one table, `rules.py`. A guide file can name a group of it with `rules_from` in place of `rules` and `short`.
+  The guides that `harness_tools` returns keep their fields.
+- Without a plan, `harness_state.stages` lists only the stages that have elements, a failed table or an open
+  repair, and `closing`. It listed every stage before and named the first one without elements as `next`.
+  `stage_note` is given only for a listed stage, and a write reply never says `stage_next: "closing"`. A plan works
+  as before. The unattended `start` answer says that a plan is what gives next calls.
+
 ## [0.3.0] - 2026-12-19
 
 ### Changed

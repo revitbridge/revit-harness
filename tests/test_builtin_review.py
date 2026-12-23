@@ -67,7 +67,7 @@ async def test_element_guide_shows_overload_and_run_once(monitored):
     async with connect(monitored()) as client:
         guide, = (await call(client, "tools", kind="guides", names=["code"]))["tools"]
         example = guide["example"]
-        assert all(s in example for s in ("parameters:", "rows:", "PlaceBeam(", "KL-300x600",
+        assert all(s in example for s in ("parameters:", "rows:", "PlaceBeam(", "Beam Type A",
                                           "StructuralType.Beam", "TypeByName<FamilySymbol>", "TryEach("))
         assert guide["signatures"]["IsCreated"] == "bool IsCreated(Element e)"
         assert example.count("name: place_beam") == example.count("parameters:") == example.count("rows:") == 2
@@ -315,7 +315,7 @@ async def test_preparation_and_after_review_restart_builtin_count(monitored, mod
         await unattended(client)
         first = unattended_card(await call(client, "call", **GRID_CALL))
         await call(client, "confirm", **first, **AUTO)
-        assert (await call(client, "call", **DERIVED))["monitor"] == "builtin"
+        assert (await call(client, "call", **DERIVED, run_again=True))["monitor"] == "builtin"
         await check_remaining(client, 20, 499)
         result = await call(client, "code", **CODE, prepare=prepare)
         assert (await collect(client, result))["prepared"]

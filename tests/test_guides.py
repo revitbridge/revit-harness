@@ -5,7 +5,7 @@ import re
 import pytest
 import yaml
 
-from revit_harness import cards, guides, helpers, mcp_server
+from revit_harness import cards, guides, helpers, mcp_server, rules
 from revit_harness.start_pack import SHORT_GUIDES
 from revit_harness.generalize_checks import messages
 from tests.fake_model import tool_turn
@@ -137,11 +137,34 @@ def test_geometry_guide_starts_with_helper_search_and_names_the_combinations():
         assert "benchmark" not in record.model_dump_json().lower()
 
 
+def test_rule_levels_decide_what_each_mode_refuses():
+    levels = {rule.id: (rule.level["ask"], rule.level["unattended"]) for rule in rules.RULES.values() if rule.level}
+    assert levels == dict(use_source=("refuse", "hint"), use_levels=("refuse", "hint"), use_rows=("refuse", "refuse"),
+                          use_builtin=("reason", "reason"))
+    for name, (ask, unattended) in levels.items():
+        assert (rules.refuses(name, False), rules.refuses(name, True)) == (ask != "hint", unattended != "hint")
+        assert ("keep_reason" in rules.text(name)) == (name != "use_rows")  # use_rows takes no reason
+
+
 def test_duplicate_guide_is_rejected(tmp_path):
     for name in (GUIDE.name, "second"):
         (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(GUIDE.model_dump()), encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate guide reference-geometry"):
         guides.load(tmp_path)
+
+
+def test_rules_from_takes_both_forms_from_the_rule_table(tmp_path):
+    record = dict(name="planning", version=1, summary="Plan.", when=[], helpers=[], rules_from="planning")
+    path = tmp_path / "planning.yaml"
+    path.write_text(yaml.safe_dump(record), encoding="utf-8")
+    loaded = guides.load(tmp_path)["planning"]
+    assert (loaded.rules, loaded.short) == (rules.lines("planning"), rules.lines("planning", short=True))
+    assert loaded.model_dump().keys() == GUIDE.model_dump().keys()  # the reply's shape has no new field
+    for change, message in ((dict(rules_from="nowhere"), "Unknown rule group nowhere"),
+                            (dict(rules=["Text."]), "not both"), (dict(short=["Text."]), "not both")):
+        path.write_text(yaml.safe_dump(record | change), encoding="utf-8")
+        with pytest.raises(ValueError, match=f"(?s)Invalid guide planning.yaml.*{message}"):
+            guides.load(tmp_path)
 
 
 @pytest.mark.anyio
@@ -162,6 +185,7 @@ async def test_guides_are_local_and_status_tracks_full_reads(monitored, model, r
         assert (await call(client, "status"))["guides_read"] == sorted(START_GUIDES)
         match = await call(client, "tools", kind="guides", task="offset wall line")
         assert match["picked_by"] == "lexical" and match["tools"] == [GUIDE.row()]
+        assert not any(guides.advice(task) for task in ("list all rooms", "tag 20 rooms", "create a level at 3000"))
         full = await call(client, "tools", kind="guides", names=[GUIDE.name], detail="full")
         row, = full["tools"]
         assert row["rules"] == GUIDE.rules and row["when"] == GUIDE.when

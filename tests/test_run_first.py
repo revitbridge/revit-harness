@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import after_review, cli, generalize, monitor, saving, written_code
+from revit_harness import after_review, cli, generalize, mcp_server, monitor, saving, written_code
 from tests.test_autonomy import AUTO, unattended, unattended_card
 from tests.test_clients import GRID_CALL
 from tests.test_grants_and_review import accepting
@@ -114,6 +114,8 @@ async def test_add_only_returns_before_review_then_reuses(monitored, walls, monk
             done = await asyncio.wait_for(call(client, "code", **CODE), 3)
             assert done["monitor"] == "after" and done["review_state"] == "pending", done
             assert not done.get("monitor_reviewed") and done["execution"]["success"]
+            # Run t23a: the spent card still offered its confirmation, and the caller tried it twice.
+            assert done["card"]["confirm"] == {"allowed": False, "how": mcp_server.CARD_RAN}, done["card"]
             assert len(ran(walls)) == len(dry_runs(walls)) == 1
             dry, = dry_runs(walls)
             assert BODY in dry["code"] and "HarnessCount0" in dry["code"]
@@ -256,7 +258,7 @@ async def test_card_threshold_excludes_other_requests(monitored, model, walls, s
         if source == "other_connection":
             async with connect(host, accepting([])) as other:
                 for _ in range(3):
-                    assert (await call(other, "call", **DERIVED))["monitor_reviewed"]
+                    assert (await call(other, "call", **DERIVED, run_again=True))["monitor_reviewed"]
         else:
             async with host.h.bound():
                 for _ in range(3):
@@ -833,7 +835,7 @@ async def test_run_first_status_counts_by_connection(monitored, walls, model):
         info = (await call(client, "status", session_id=first["session_id"]))["run_first"]
         assert info["enabled"] is True and "disabled_because" not in info
         assert info["review_first_because"] == {"not_user_code": 1}
-        assert (await call(client, "call", **DERIVED))["code"] == "monitor_rejected"
+        assert (await call(client, "call", **DERIVED, run_again=True))["code"] == "monitor_rejected"
         later = await call(client, "code", **CODE)
         assert later["monitor"] == "after"
         await publication(client, later)
@@ -938,7 +940,7 @@ async def test_local_threshold_includes_background_card_reviews(monitored, model
     model.turns.extend([reply(**APPROVE)] * 4)
     async with connect(host, accepting([], {"keep": []})) as client:
         for _ in range(2):
-            assert (await call(client, "call", **DERIVED))["monitor_reviewed"]
+            assert (await call(client, "call", **DERIVED, run_again=True))["monitor_reviewed"]
         done = await call(client, "code", **CODE)
         assert done["monitor"] == "after" and (await publication(client, done))["saved"]
         assert (await call(client, "review_tools"))["discarded"] == [NAME]

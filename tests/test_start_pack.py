@@ -51,7 +51,8 @@ async def test_first_answer_lists_creating_tools_sources_guides_and_an_approved_
         assert table["rows_from"]["map"]["top_level_name"] == "next_level"
         # Task book 32 N3: the second example types one storey as a table and crosses it with levels.
         assert typed["rows_from"]["source"] == "table" and typed["rows_from"]["cross"]["pairs"] is True
-        assert typed["rows_from"]["cross"]["names"] and typed["rows_from"]["map"]["level_name"] == "level"
+        assert typed["rows_from"]["cross"]["storeys"] == ["F2", "F3"]
+        assert typed["rows_from"]["map"]["level_name"] == "level"
         assert [entry["tool"] for entry in reads["calls"]] == ["query_levels", "list_types"]
         status = await call(client, "status")
         assert {"planning", "defaults"} <= set(status["guides_read"])
@@ -96,6 +97,37 @@ def test_build_cuts_saved_tools_first():
     assert start_pack.short("First sentence here. " * 10, 50) == ("First sentence here. " * 2).strip()
     assert start_pack.tool_line(SimpleNamespace(name="t", description="d", parameters=[]), False) == dict(
         name="t", description="d", params=[])
+
+
+def test_unattended_pack_keeps_room_for_saved_tools():
+    """The real run of 2026-12-21: 2,319 characters of creating tools and 191 of editing. Its start answer was 5,615
+    characters at 5f0c3a7 and listed 1, 2 and 1 of 1, 2 and 3 saved tools of 189 characters."""
+    creating, editing = ["c" * 2315], ["e" * 187]
+    listed = []
+    for count in range(4):
+        tools = [dict(name="t" * 40, description="d" * 75, params=["p" * 16], approved=True)] * count
+        assert all(len(compact(tool)) == 189 for tool in tools), [len(compact(tool)) for tool in tools]
+        pack = start_pack.build(creating, start_pack.source_lines(), tools, guides.catalogue, editing=editing,
+                                unattended=True)
+        assert count or len(compact(pack)) <= 5615
+        assert len(pack["sources"]) == len(mcp_server.row_sources.SOURCES)
+        listed.append(len(pack["tools"]))
+    assert listed == [0, 1, 2, 1]
+
+
+@pytest.mark.parametrize("form", ["typed", "single", "table", "grid_segments"])
+async def test_only_a_rows_from_winner_replaces_the_table_example(monitored, revit, monkeypatch, form):
+    Rows(revit)
+    monkeypatch.setattr(mcp_server.experience, "winners",
+                        lambda revit: {"OST_Walls": dict(tool="create_wall", form=form)})
+    async with connect(monitored(), settle=False) as client:
+        _, answer = await question_and_answer(client, "unattended")
+    example = answer["start"]["examples"][1]
+    if form in ("typed", "single"):
+        assert example == start_pack.EXAMPLES[1]
+    else:
+        assert example["use"] == "Example for create_wall."
+        assert example["harness_call"]["rows_from"]["source"] == form
 
 
 async def test_frozen_protocol_has_no_mode_answer(server):

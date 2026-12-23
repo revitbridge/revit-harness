@@ -5,18 +5,11 @@ import json
 import math
 
 from revit_harness import lean_spec, row_sources, row_table
+from revit_harness.errors import FieldError
 
 
 OPERATIONS = {"map", "cross", "join", "where", "set", "skip", "plus"}
 FIELDS_SHOWN = 40
-
-
-class FieldError(ValueError):
-    """Task book 30 L2: a refusal about one rows_from field (map, set, where, cross, join or rows_from)."""
-    def __init__(self, message, field, **details):
-        super().__init__(message)
-        self.field = field
-        self.details = details
 
 
 class UnknownField(ValueError):
@@ -91,6 +84,9 @@ def operation(form, names):
         if op == "add" and type(b) in (int, float) and math.isfinite(b):
             reference(a)
             return lambda row: number(row, a) + b
+    if op in ("material", "type", "level") and isinstance(args, str):
+        # A named reference is a constant here. On typed rows it stands alone.
+        raise ValueError(f"Invalid mapping operation {op}. Send {json.dumps({'value': form}, ensure_ascii=False)}.")
     raise ValueError(f"Invalid mapping operation {op}.")
 
 

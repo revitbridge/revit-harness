@@ -5,7 +5,7 @@ from typing import Annotated
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from revit_harness import helpers
+from revit_harness import helpers, rules as rule_table
 
 
 Line = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, pattern=r"^[^\r\n\x85\u2028\u2029]+$")]
@@ -23,6 +23,20 @@ class Guide(BaseModel):
     helpers: list[Line]
     example: str | None = Field(None, min_length=1, max_length=1500)
     version: int = Field(ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def from_table(cls, data):
+        """``rules_from: <group>`` takes both forms of the rules from rules.py. The loaded record has the usual shape."""
+        if not isinstance(data, dict) or "rules_from" not in data:
+            return data
+        data = dict(data)
+        group = data.pop("rules_from")
+        if data.keys() & {"rules", "short"}:
+            raise ValueError("Give rules or rules_from, not both")
+        if not isinstance(group, str) or group not in rule_table.GROUPS:
+            raise ValueError(f"Unknown rule group {group}")
+        return dict(data, rules=rule_table.lines(group), short=rule_table.lines(group, short=True))
 
     @model_validator(mode="after")
     def check_helpers(self):

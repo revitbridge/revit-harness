@@ -1,11 +1,12 @@
 """Source reads through the fake add-in and typed tables through a connected MCP client."""
 import argparse
 from collections import Counter
+import json
 from pathlib import Path
 
 import pytest
 
-from revit_harness import cli
+from revit_harness import cli, reply_budgets
 from tests.fake_revit import WALL, SNAPSHOT_RESULT
 from tests.test_element_rows import LEVEL, Rows
 from tests.test_grants_and_review import accepting
@@ -91,6 +92,43 @@ async def test_grid_and_level_sources(server, revit):
     assert len({code for key, _, _, code in doc.queries if key == "grids"}) == 1
 
 
+async def test_storeys_selects_bases_after_pairing(server, revit):
+    from revit_harness.errors import ApiError
+    doc = Drawing(revit)
+    doc.levels = [dict(name=f"F{i}", z=z) for i, z in enumerate([0, 15, 27, 38], 1)]
+    host = server()
+    pairs = dict(source="levels", pairs=True)
+    f2 = dict(level="F2", next_level="F3", height=3657.6, level_number=2)
+    f3 = dict(level="F3", next_level="F4", height=3352.8, level_number=3)
+    assert await source(host, **pairs, names=["F2", "F3"]) == ([f2], {})
+    assert await source(host, **pairs, storeys=["F3", "F2"]) == ([f2, f3], {})
+    assert await source(host, **pairs, storeys=["F2", "F4"]) == ([f2], {"no_next_level": 1})
+    assert await source(host, **pairs, storeys=["F2", "F9"]) == ([f2], {"unknown_storey": 1})
+    with pytest.raises(ApiError) as caught:
+        await source(host, **pairs, storeys=["F4"])
+    assert caught.value.payload["skipped"] == {"no_next_level": 1}
+    for args in ({}, dict(pairs=False), dict(pairs=True, names=["F3"])):
+        with pytest.raises(ValueError, match="storeys"):
+            await source(host, source="levels", storeys=["F2"], **args)
+    for invalid in ("F2", [""], ["F2", "F2"], [2]):
+        with pytest.raises(ValueError, match="storeys"):
+            await source(host, **pairs, storeys=invalid)
+
+
+async def test_grid_catalogue_l_plan_crossed_with_named_storeys(server, revit):
+    doc = Drawing(revit)
+    async with connect(server()) as client:
+        item, = (await call(client, "tools", kind="sources", names=["grid_intersections"]))["tools"]
+        example = item["example"]
+        spec = example["rows_from"]
+        spec["cross"] = dict(source="levels", pairs=True, storeys=["L1", "L3"])
+        spec["map"].update(level_name="level", type_name={"value": "OST_Columns-TypeA"})
+        result = await call(client, "call", **example, count_by=["level_name", "grid_a"])
+        assert result.get("rows") == 16 and result["skipped"] == {"skip": 2}, result
+        assert result["by"] == {"level_name": {"L1": 8, "L3": 8}, "grid_a": {"1": 6, "2": 6, "3": 4}}
+        assert not doc.writes
+
+
 async def test_line_sources_and_filters(server, revit):
     kind = "cad"
     doc = Drawing(revit)
@@ -155,6 +193,7 @@ async def test_room_edge_door_example_resolves_host(server, revit):
         spec = example["rows_from"]
         assert example["tool"] == "create_door_on_wall" and "neighbour_name" in spec["where"]
         spec["map"]["type_name"] = {"value": "OST_Doors-TypeA"}
+        spec["where"]["neighbour_name"] = {"eq": "走廊"}
         preview = await call(client, "call", **example, count_by=["neighbour_name", "type_name"])
         assert preview.get("first") == [dict(x=1500, y=6000, type_name="OST_Doors-TypeA", level_name="L1")], preview
         assert preview["by"] == {"neighbour_name": {"走廊": 1}, "type_name": {"OST_Doors-TypeA": 1}}
@@ -241,6 +280,7 @@ async def test_builtin_columns_and_change_at_dispatch(server, revit):
         assert preview.get("rows") == 72 and preview["first"][0]["top_level_name"] == "L2", preview
         done = await call(client, "call", **args, rows_ticket=preview["rows_ticket"])
         assert done.get("count_ok") and done["by"] == preview["by"] and len(doc.writes) == 1, done
+        args["rows_from"]["map"]["top_offset"] = {"value": 100}  # new rows, so the write is dispatched
         preview = await call(client, "call", **args, preview=True)
         handle = revit.handler
 
@@ -418,14 +458,34 @@ async def test_owner_directories_and_frozen_file(server, revit, tmp_path, suffix
     cli._driving_options(parser.add_subparsers(dest="command"))
     opts = parser.parse_args(["mcp", "--data-dir", str(tmp_path / "other"), "--data-dir", str(directory)])
     async with connect(server(**vars(opts)), accepting([])) as client:
-        for location in (outside, directory / ".." / outside.name):
-            denied = await call(client, "code", rows_from=dict(spec, path=str(location)), preview=True, **LEVEL_CODE)
-            assert denied["state"] == "error" and "--data-dir" in denied["text"]
+        # The refusal names the folders. A relative path starts there, never in the server's working folder.
+        for location in (outside, directory / ".." / outside.name, "../levels.csv", "missing.csv", "C:levels.csv"):
+            for tool, args in (("code", LEVEL_CODE), ("call", dict(tool="create_level"))):
+                denied = await call(client, tool, rows_from=dict(spec, path=str(location)), preview=True, **args)
+                assert denied["state"] == "error" and str(directory) in denied["text"] and "table.text" in denied["text"], denied
+                assert denied["errors"][0]["field"] == "table.path" and len(json.dumps(reply_budgets.error_reply(denied))) <= reply_budgets.ERROR
+        named = await call(client, "code", rows_from=dict(spec, path=path.name), preview=True, **LEVEL_CODE)
+        assert named["rows"] == 2, named
+        (tmp_path / "other").mkdir()
+        (tmp_path / "other" / path.name).write_text(text, encoding="utf-8")
+        twice = await call(client, "code", rows_from=dict(spec, path=path.name), preview=True, **LEVEL_CODE)
+        assert "several data folders" in twice["text"], twice
         result = await call(client, "code", rows_from=spec, preview=True, **LEVEL_CODE)
         assert result["rows"] == 2, result
         path.write_text("", encoding="utf-8")
         done = await call(client, "code", rows_from=spec, rows_ticket=result["rows_ticket"], **LEVEL_CODE)
         assert done.get("rows") == 2 and done["count_ok"] and "Height = 2000" in doc.writes[-1], done
+
+
+async def test_a_named_reference_beside_map_is_refused_with_its_form(server, revit):
+    Drawing(revit)
+    spec = dict(source="table", text="h\n1000", map=dict(height="h"), set={"STRUCTURAL_MATERIAL_PARAM": {"material": "C35"}})
+    async with connect(server()) as client:
+        denied = await call(client, "code", rows_from=spec, preview=True, **LEVEL_CODE)
+        assert 'Send {"value": {"material": "C35"}}.' in denied["text"], denied
+        spec["set"] = {"STRUCTURAL_MATERIAL_PARAM": {"value": {"material": "C35"}}}
+        named = await call(client, "code", rows_from=spec, preview=True, **LEVEL_CODE)
+        assert named["first"][0]["set"] == {"STRUCTURAL_MATERIAL_PARAM": {"material": "C35"}}, named
 
 
 async def test_source_count_and_pending_change(server, revit):

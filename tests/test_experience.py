@@ -50,7 +50,9 @@ async def test_two_connections_change_examples_and_digest_resets(monitored, revi
     async with connect(monitored(), settle=False) as client:
         ticket = (await call(client, "status"))["mode_ticket"]
         start = (await call(client, "mode", mode_ticket=ticket, mode="unattended"))["start"]
-        assert "rows" in next(e["harness_call"] for e in start["examples"] if e["harness_call"].get("tool") == "create_wall")
+        # A typed winner never replaces the start answer's table example. The stage and tool views still show it.
+        example = next(e["harness_call"] for e in start["examples"] if e["harness_call"].get("tool") == "create_wall")
+        assert "rows" not in example and example["rows_from"]["source"] == "table"
         view = (await call(client, "state", plan=[{"stage": "walls"}]))["stages"]
         assert view["call"]["rows"] and "from" not in view["call"]
         listing = await call(client, "tools", names=["create_wall"], detail="full")

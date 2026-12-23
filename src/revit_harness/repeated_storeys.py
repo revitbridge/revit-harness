@@ -13,6 +13,7 @@ No other pattern is tried."""
 from collections import Counter
 import csv
 from io import StringIO
+from itertools import pairwise
 import json
 import math
 
@@ -229,7 +230,12 @@ def propose(rows, levels):
     columns = {k: "row_" + k if k in CROSS else k for k in first[0]}
     if not columns:
         return None
+    # Keep one column for the row count even when every value is constant.
     forms = dict(columns)
+    for key in forms:
+        if len(columns) > 1 and key not in patterns and all(same_json(row[key], first[0][key]) for row in first):
+            forms[key] = {"value": first[0][key]}
+            del columns[key]
     for field, found in patterns.items():
         if found[0] == "add":
             forms[field] = {"add": ["level_number", found[1]]}
@@ -241,24 +247,24 @@ def propose(rows, levels):
     settings.update({k[len(SET):]: {"value": v} for k, v in constants.items()})
     for key in bases:
         mapping[key] = "level"
-    cross = {"source": "levels", "names": sorted(names, key=order.get)}
+    selected = sorted(names, key=order.get)
+    cross = {"source": "levels", "names": selected}
     if tops:
         top_of = {base_of[key]: key[index[tops[0]]] for key in best}
         if any(key[index[t]] != top_of[base_of[key]] for key in best for t in tops):
             return None
         tops_used = set(top_of.values())
-        if len(tops_used) == 1:
+        above = {a["level"]: b["level"] for a, b in pairwise(levels)}
+        if all(above.get(base) == top for base, top in top_of.items()):
+            cross = {"source": "levels", "storeys": selected, "pairs": True}
+            for key in tops:
+                mapping[key] = "next_level"
+        elif len(tops_used) == 1:
             for key in tops:
                 mapping[key] = {"value": next(iter(tops_used))}
         else:
-            together = sorted(set(names) | tops_used, key=lambda n: order.get(n, len(order)))
-            if all(t in order for t in tops_used) and set(zip(together, together[1:])) == set(top_of.items()):
-                cross = {"source": "levels", "names": together, "pairs": True}
-                for key in tops:
-                    mapping[key] = "next_level"
-            else:
-                for key in tops:
-                    mapping[key] = {"lookup": {"key": "level", "table": dict(top_of)}}
+            for key in tops:
+                mapping[key] = {"lookup": {"key": "level", "table": dict(top_of)}}
     query = {"source": "table", "text": csv_text(first, columns), "cross": cross, "map": mapping}
     if settings:
         query["set"] = settings
@@ -267,14 +273,13 @@ def propose(rows, levels):
     if others:
         query["plus"] = others
     # Replay the actual grammar on the table and the named levels.
-    table = row_table.parse({"text": query["text"]}, [])
-    selected = [item for item in levels if item["level"] in cross["names"]]
     if cross.get("pairs"):
         right = [dict(level=a["level"], next_level=b["level"], height=b["elevation"] - a["elevation"],
-                      level_number=a.get("level_number")) for a, b in zip(selected, selected[1:])]
+                      level_number=a.get("level_number")) for a, b in pairwise(levels) if a["level"] in selected]
     else:
-        right = selected
+        right = [item for item in levels if item["level"] in selected]
     try:
+        table = row_table.parse({"text": query["text"]}, [])
         generated = row_mapping.combine({k: v for k, v in query.items() if k != "plus"}, table, right, [], Counter())
     except (ValueError, KeyError, TypeError):
         return None

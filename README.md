@@ -32,7 +32,7 @@ uvx revit-harness --version
 ```
 
 To install it in your Python environment, run `pip install revit-harness`.
-Harness 0.3.0 requires `revit-bridge==0.15.1`. Opening a view by ID requires
+Harness 0.4.0 requires `revit-bridge==0.15.1`. Opening a view by ID requires
 Revit Bridge add-in 0.7.0 or later.
 For the stdio MCP server, install the extra with `pip install "revit-harness[mcp]"`.
 Live model operations require Revit on Windows with the Revit Bridge add-in running
@@ -52,7 +52,7 @@ revit-harness doctor          # add --json for one JSON document
 ```
 
 ```text
-revit-harness 0.3.0  (C:\tools\venv\Scripts\revit-harness)
+revit-harness 0.4.0  (C:\tools\venv\Scripts\revit-harness)
 MCP server: available
 Model planner: environment / my-model, key set
 Revit: connected at 127.0.0.1:18080, add-in 0.7.0, open view by id: yes
@@ -960,10 +960,12 @@ the lexical results against the full descriptions. Undecided rows carry
 `judged: false`. A busy connection uses local results immediately.
 
 With chat approval, `harness_state` reads progress from memory in at most
-3,000 JSON characters plus the open repair list. Pass its `seq` as `since` for changed progress rows only.
-Check `harness_state.repairs` before finishing. It lists up to 50 open
-failed rows for this connection, including completed background
-writes. Close some to see the rest counted by `repairs_more`.
+3,000 JSON characters plus the open repairs. Pass its `seq` as `since` for changed progress rows only.
+Check `harness_state.repairs` before finishing. It groups the open
+failed rows of this connection by tool and error, including completed
+background writes, with a count and one example each. Send
+`repairs: {"group": "<group>"}` for the ID, values and full error of every
+row in a group, and `repairs: {}` when `repairs_more` counts further groups.
 Name repair IDs in `repairs` on the corrective `harness_code` or `harness_call`.
 They close when the write succeeds. To leave an item unresolved, send
 `abandon: [{id, reason}]` on either tool, alone or with a write, with at
@@ -1857,8 +1859,8 @@ the available mode. The ticket stays valid.
 - **Ask** keeps card approval forms and falls back to personal approval
   in chat when needed.
 - **Unattended** normally reviews the first card and each renewal before
-  execution. Qualifying run-once code can run before review, including on
-  the first card. Later built-in creating tools can skip review. The agent cannot
+  execution. Qualifying run-once code and new row functions can run before
+  review, including on the first card. Later built-in creating tools can skip review. The agent cannot
   save with unverified writes. Read the short defaults guide with
   `harness_tools({"kind":"guides","names":["defaults"]})`. Apply the
   defaults without asking and list those used and any assumptions in the
@@ -1932,6 +1934,13 @@ follows both the save name and the code's
 normalized tokens. Three unfinished reviews of the same code force the
 next review to finish before that write.
 
+In unattended mode this includes a new row function of `harness_code`.
+It is saved when the monitor approves it, not before. Until then a
+`harness_call` by its name or the same code sent again also runs at once.
+A call that needs the saved function waits for the review. If the monitor
+rejects it, the rows stay in the model, `ran_before_review` lists them and
+nothing is saved. A table that changed nothing is not reviewed.
+
 Before measuring a change, the harness checks that the add-in advertises
 `features.document_changes: true` and returns a valid `get_document_state`
 header for the document. Otherwise the monitor reviews the card first
@@ -1939,7 +1948,8 @@ with `review_first_because: "no_change_journal"`. The separate category limit
 on written code still applies.
 
 The harness dry-runs the exact change and verifies rollback. It permits
-modifications and unchanged counts. Deletions require review first.
+modifications and unchanged counts. Deletions require review first, except in a row table where Revit only
+replaced internal elements.
 When supplied, `expect` must match the model categories and counts added.
 The harness ignores identified dependants such as sketch lines and constraints
 unless explicitly counted. With `expect` but no category breakdown, the total must

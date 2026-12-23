@@ -33,6 +33,7 @@ class UnitUtils { public static double ConvertToInternalUnits(double n, UnitType
 record Definition(SpecTypeId Spec, string Name = "") { public SpecTypeId GetDataType() => Spec; }
 record InternalDefinition(SpecTypeId Spec, string Name, BuiltInParameter BuiltInParameter) : Definition(Spec, Name);
 class Parameter {
+    public string Id => Key;
     public object Value;
     public string Key;
     public bool IsReadOnly => Key == "locked";

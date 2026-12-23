@@ -39,10 +39,12 @@ async def present_ids(client, document, ids):
     return None
 
 
-def table(outcome):
-    """Keep only private IDs, counts, checks and zero-based failure indices."""
-    item = {key: outcome[key] for key in ("name", "rows", "ok", *CHECKS)}
-    return dict(item, categories=outcome.pop("categories"), failed=[r["index"] for r in outcome["failed"]], table=True)
+def table(outcome, checks=()):
+    """Keep only private IDs, counts, checks and zero-based failure indices. ``checks``: the names of the row
+    checks that ran on every successful row (element_rows.fixed_checks)."""
+    item = {key: outcome.get(key) for key in ("name", "rows", "ok", *CHECKS)}
+    return dict(item, categories=outcome.pop("categories"), failed=[r["index"] for r in outcome["failed"]], table=True, checks=list(checks),
+                kind=outcome.get("category"))
 
 
 def entry(name, category, receipt, success):
@@ -52,7 +54,7 @@ def entry(name, category, receipt, success):
     if success and category:
         ids = [value] if type(value) is int and value > 0 else extract_ids(value)
     classes = receipt.get("classes", {})
-    return dict(name=name, rows=1, ok=int(success), failed=[] if success else [0],
+    return dict(name=name, rows=1, ok=int(success), failed=[] if success else [0], checks=[], kind=category,
                 categories=dict.fromkeys(ids, category), rows_ok=success,
                 count_ok=bool(ids) if category else None, verified=success,
                 nothing_moved=classes.get("moved") == 0 if classes else None,
@@ -67,12 +69,21 @@ class Built:
         name = item["name"]
         row = self.tools.setdefault(name, dict(name=name, rows=0, ok=0, failed=[], categories={},
                                               **dict.fromkeys(CHECKS, True)))
+        # Name a check only when every write that succeeded under this name ran it, so none hides a gap.
+        ran = item.get("checks", ())
+        if not row["ok"]:
+            row["checks"] = list(ran)
+        elif item["ok"]:
+            row["checks"] = [name for name in row["checks"] if name in ran]
+        if item["ok"]:
+            # The kind as the write named it, for elements the journal did not confirm.
+            row.setdefault("kinds", set()).update(item.get("kinds") or {item.get("kind")} - {None, ""})
         row["failed"].extend(row["rows"] + i for i in item["failed"])
         row["rows"] += item["rows"]
         row["ok"] += item["ok"]
         row["categories"].update(item["categories"])
-        if item.get("table"):
-            # Task book 32 N4: categories a fixed-check table created, apart from single calls.
+        if item.get("table") and set(ran) - {"created"} and item["rows_ok"] is not None:
+            # Task book 32 N4: categories a checked table created, apart from single calls.
             row.setdefault("table_categories", set()).update(item["categories"].values())
         for check in CHECKS:
             if item[check] is False or row[check] is True:
@@ -88,13 +99,30 @@ class Built:
     def table_categories(self):
         return set().union(*(item.get("table_categories", ()) for item in self.tools.values()))
 
+    def reads_unchecked(self, code):
+        """Whether read-only probe code names a category or an element of a tool that ran no check beyond IsCreated.
+        The closing rule sends the caller to read exactly those."""
+        rows = [item for item in self.tools.values() if not set(item["checks"]) - {"created"}]
+        ids = {str(key) for item in rows for key in item["categories"]}
+        kinds = set().union(*(item.get("kinds", set()) | set(item["categories"].values()) for item in rows))
+        order = list(code_words(code) or ())
+        words = set(order)
+        named = {word for word in words if word.startswith("OST_")} | {CLASSES[word] for word in words & CLASSES.keys()}
+        # A class this table does not map (Duct, Pipe, Opening, FamilyInstance, a base class) may hold what an
+        # unchecked tool built, so the read runs.
+        other = any(a == "typeof" and b == "(" and c not in CLASSES for a, b, c in zip(order, order[1:], order[2:]))
+        return bool(named & kinds or rows and (other or "FamilyInstance" in words)
+                    or {word.rstrip("lL") for word in words} & ids)
+
     async def report(self, client=None, document=None):
         rows, by_category = [], defaultdict(set)
         for item in self.tools.values():
             for key, category in item["categories"].items():
                 by_category[category].add(key)
-            row = {k: item[k] for k in ("name", "rows", "ok", *CHECKS)}
-            rows.append(dict(row, failed=list(item["failed"]), ids=set(item["categories"])))
+            row = {k: item[k] for k in ("name", "rows", "ok")}
+            if item["rows_ok"] is not None:
+                row.update({k: item[k] for k in CHECKS})
+            rows.append(dict(row, checks=list(item["checks"]), failed=list(item["failed"]), ids=set(item["categories"])))
         present = await present_ids(client, document, set().union(*by_category.values()))
 
         def count(ids):

@@ -86,7 +86,7 @@ async def test_status_contracts_and_report_instruction(server, enabled):
         assert "tools_to_review" not in session_fields or session_fields["tools_to_review"]["items"] == fields["tools_to_review"]["items"]
         assert tools["harness_code"].input_schema["properties"]["single_use"]["default"] is False
         code = tools["harness_code"]
-        assert ("Without rows run once" in code.description) == enabled
+        assert ("code runs once and is not saved as a tool" in code.description) == enabled
         assert ("A successful run is saved" in code.description) != enabled
         if enabled:
             assert code.input_schema["properties"]["single_use"]["description"] == (

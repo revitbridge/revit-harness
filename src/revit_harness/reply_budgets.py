@@ -6,13 +6,16 @@ Budgets in characters of the reply's wire text, all in one place:
 - an error reply: 900;
 - a plain harness_tools list after the start pack (names only): 4,000;
 - a harness_tools `names` call: 4,000 per name;
-- harness_status with report: 'full': 12,000, and each section in it at most 2,000.
+- harness_status with report: 'full': 12,000, and each section in it at most 2,000;
+- the open repairs in harness_state, in every mode: 1,500 for the groups and 3,000 for one page of a lookup.
 
+Failed rows with the same check and error text are one entry of failed, with count and the row indexes.
 Ask mode and the 0.2.0 protocol are never shaped. The moved fields stay in the ledger, the histories, the
 trace and the unattended report."""
 from collections import deque
 from dataclasses import dataclass, field
 
+from revit_harness import ablation
 from revit_harness.cards import line_json, one_line
 
 WRITE = 900
@@ -23,6 +26,9 @@ TOOLS_LIST = 4000
 TOOLS_PER_NAME = 4000
 STATUS_FULL = 12000
 SECTION = 2000
+REPAIRS = 1500
+REPAIRS_PAGE = 3000
+EXAMPLE_ROW = 120
 
 WRITE_TOOLS = ("harness_call", "harness_code", "harness_confirm", "harness_result")
 WRITTEN = ("done", "partial", "check")
@@ -54,7 +60,46 @@ def budget(kind, result):
         return TOOLS_PER_NAME * max(1, len(result.get("tools", ())))
     if kind == "status full":
         return STATUS_FULL
-    return WRITE + PER_FAILED * min(len(result.get("failed") or ()), FAILED_SHOWN)
+    return WRITE + PER_FAILED * min(sum(row.get("count", 1) for row in result.get("failed") or ()), FAILED_SHOWN)
+
+
+def page(head, name, rows, offset, limit):
+    """As many rows as fit one reply. total counts them all."""
+    reply = dict(head, total=len(rows), **{name: []})
+    size = len(line_json(reply)) + 60  # next_offset and the reply's own fields
+    for row in rows[offset:]:
+        size += len(line_json(row)) + 2
+        if size > limit and reply[name]:
+            reply["next_offset"] = offset + len(reply[name])
+            break
+        reply[name].append(row)
+    return reply
+
+
+def spans(indexes):
+    """0-3, 7 for the row positions 0, 1, 2, 3 and 7."""
+    found = []
+    for index in sorted(indexes):
+        if found and index == found[-1][1] + 1:
+            found[-1][1] = index
+        else:
+            found.append([index, index])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in found)
+
+
+def group_failed(reply):
+    """One entry per distinct check and error: the first such row, how many there are and their indexes."""
+    failed = reply.get("failed")
+    if not isinstance(failed, list) or not all(isinstance(row, dict) and type(row.get("index")) is int for row in failed):
+        return
+    found = {}
+    for row in failed:
+        found.setdefault((row.get("check"), row.get("error")), []).append(row)
+    groups = list(found.values())
+    reply["failed"] = [dict(rows[0], count=len(rows), indexes=spans(r["index"] for r in rows)) if len(rows) > 1 else rows[0]
+                       for rows in groups[:FAILED_SHOWN]]
+    if left := sum(map(len, groups[FAILED_SHOWN:])):
+        reply["failed_more"] = left
 
 
 def shape(tool, result, memory, arguments):
@@ -65,7 +110,7 @@ def shape(tool, result, memory, arguments):
         if stage and stage != memory.last_stage:
             result["stage_next"] = stage
         memory.last_stage = stage
-    if not ENABLED or not isinstance(result, dict):
+    if not ENABLED or not isinstance(result, dict) or ablation.skipped("no-context", "reply_trimming"):
         return result
     written = False
     typed = tool == "harness_call" and ("rows" in arguments or bool(arguments.get("rows_ticket")))
@@ -76,13 +121,21 @@ def shape(tool, result, memory, arguments):
             or arguments.get("id") in memory.typed)
     if result.get("state") == "error":
         result = error_reply(result)
-    elif tool in WRITE_TOOLS and result.get("state") in WRITTEN and result.get("evidence_id"):
+    elif tool in WRITE_TOOLS and result.get("state") in WRITTEN and (
+            result.get("evidence_id") or result.get("existing")):
         result, written = write_reply(result, memory, seen=seen), True
+    elif tool in WRITE_TOOLS and result.get("partial") and isinstance(execution := result.get("execution"), dict):
+        # A TryEach run gives its failed rows three times.
+        result = dict(result, execution={k: v for k, v in execution.items() if k != "failed"})
+        if isinstance(value := execution.get("result"), dict) and value.get("failed") == result.get("failed"):
+            result["execution"]["result"] = {k: v for k, v in value.items() if k != "failed"}
+        group_failed(result)
     if tool in WRITE_TOOLS:
         current = result.get("next")
         if written and current is not None and current == memory.last_next:
             result.pop("next")
-        memory.last_next = current
+        if not (written and fit(result)):
+            memory.last_next = current
     return result
 
 
@@ -112,9 +165,11 @@ def write_reply(result, memory, *, seen):
     ids = reply.get("ids")
     if isinstance(ids, list) and len(ids) > 2 * IDS_SHOWN:
         reply.update(ids=ids[:IDS_SHOWN] + ids[-IDS_SHOWN:], ids_total=len(ids))
-    failed = reply.get("failed")
-    if isinstance(failed, list) and len(failed) > FAILED_SHOWN:
-        reply.update(failed=failed[:FAILED_SHOWN], failed_more=len(failed) - FAILED_SHOWN)
+    group_failed(reply)
+    existing = reply.get("existing")
+    if isinstance(existing, list) and len(existing) > FAILED_SHOWN and all("id" in row for row in existing):
+        # Rows this session wrote earlier. The text counts them and harness_state lists them.
+        reply.update(existing=existing[:FAILED_SHOWN], existing_more=len(existing) - FAILED_SHOWN)
     # The preview's samples repeat rows_sample's first and last row; empty groups say nothing.
     for key in SAMPLES:
         reply.pop(key, None)
@@ -129,6 +184,19 @@ def write_reply(result, memory, *, seen):
         else:
             memory.shown.append(typed)
     return reply
+
+
+def fit(reply):
+    """Make room for a notice beside the rows that were left out. The text keeps their number. True when the
+    reminder for the end of the task waits for a later reply."""
+    if not reply.get("notices") or not all("id" in row for row in reply.get("existing") or [{}]):
+        return False
+    waits = len(line_json(reply)) > WRITE and str(reply.get("next")).startswith("At task end ")
+    if waits:
+        reply.pop("next")
+    while reply["existing"] and len(line_json(reply)) > WRITE:
+        reply.update(existing=reply["existing"][:-1], existing_more=reply.get("existing_more", 0) + 1)
+    return waits
 
 
 def error_reply(result):
@@ -160,7 +228,7 @@ def error_reply(result):
 
 def names_reply(result):
     """A harness_tools names call: one example in the whole reply and no tool_changes."""
-    if not ENABLED:
+    if not ENABLED or ablation.skipped("no-context", "names_trimming"):
         return result
     reply = {k: v for k, v in result.items() if k != "tool_changes"}
     seen = False

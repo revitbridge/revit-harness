@@ -8,7 +8,7 @@ import pytest
 from mcp import ClientSession, types
 from mcp.shared.memory import create_client_server_memory_streams
 from revit_bridge.evidence.ledger import Ledger
-from revit_harness import mcp_server
+from revit_harness import mcp_server, reply_budgets
 from revit_harness.console import Output
 from revit_harness.mcp_server import MCPHost
 from revit_harness.trace import Redactor
@@ -81,6 +81,32 @@ async def start_ask(client):
     assert first["mode_pending"] and first["mode_notice"]
     answer = await call(client, "mode", mode="ask", mode_ticket=first["mode_ticket"])
     assert answer["mode"] == "ask" and answer["mode_by"] == "client"
+
+
+async def open_repairs(client):
+    """Every open repair through the lookups of harness_state, each page within its budget."""
+    groups, rows = [], []
+
+    async def pages(name, **group):
+        offset = 0
+        while offset is not None:
+            reply = await client.call_tool("harness_state", {"repairs": dict(group, offset=offset)})
+            assert len(reply.content[0].text) <= reply_budgets.REPAIRS_PAGE + 100, reply.content[0].text
+            page = reply.structured_content["repairs"]
+            yield page, page[name]
+            offset = page.get("next_offset")
+
+    async for _, found in pages("groups"):
+        groups.extend(found)
+    for group in groups:
+        heads, items = [], []
+        async for page, found in pages("rows", group=group["group"]):
+            heads.append(page)
+            items += [dict(item, tool=page["tool"], check=page["check"], error=heads[0]["error"]) for item in found]
+        assert not any("error" in page for page in heads[1:])
+        assert (group["count"], group["example"]["id"]) == (len(items), items[0]["id"])
+        rows.extend(items)
+    return rows
 
 
 async def status_entries(client, section, **options):

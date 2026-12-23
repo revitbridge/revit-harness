@@ -124,6 +124,39 @@ async def test_unattended_typed_preview_and_ignored_reason(monitored, revit, siz
         assert not doc.queries and not dry_runs(revit)
 
 
+async def test_one_reason_field_answers_every_refusal_that_takes_one(server, monitored, revit):
+    doc = Drawing(revit)
+    reason = "The designer moved these elements off the grid by hand."
+    typed = dict(COLUMN_CODE, code="return Level.Create(document, x);", rows=COLUMNS)
+    async with connect(server(), accepting([])) as client:
+        for sent, code in ((dict(keep_reason=" " * 20 + "short reason" + " " * 20), "invalid_arguments"),
+                           (dict(keep_reason="x" * 501), "invalid_arguments"), ({}, "use_source")):
+            assert (await call(client, "code", **typed, **sent)).get("code") == code
+        done = await call(client, "code", **typed, keep_reason=reason)
+        assert done["ok"] == len(COLUMNS) and "ignored" not in done, done
+        wall = dict(tool="create_wall", rows=VERTICAL + HORIZONTAL)
+        assert (await call(client, "call", **wall))["code"] == "use_source"
+        kept = await call(client, "call", **wall, keep_reason=reason)
+        assert kept["ok"] == len(wall["rows"]) and "ignored" not in kept, kept
+        # Generated rows and single calls have nothing to explain.
+        single = await call(client, "call", tool="create_wall", params=dict(VERTICAL[0], start_x=9), keep_reason=reason)
+        assert single["ignored"] == ["keep_reason"], single
+    assert len(doc.writes) == 2
+    async with connect(monitored()) as client:
+        await unattended(client)
+        card = await call(client, "call", tool="create_wall", rows=HORIZONTAL, keep_reason=reason)
+        assert card["ignored"] == ["keep_reason"], card
+        # The function's reason is recorded. One sent under its own name wins.
+        await call(client, "confirm", **unattended_card(card), **AUTO)
+        own = "Each column gets its own label."
+        for i, (sent, kept) in enumerate(((dict(keep_reason=reason), reason),
+                                          (dict(keep_reason=reason, own_function_reason=own), own))):
+            result = await call(client, "code", **dict(typed, name=f"build_{i}", rows=COLUMNS[i:i + 1]), **sent)
+            assert result.get("ok") == 1, result
+            row = (await call(client, "status", report="full"))["unattended_report"]["runs"][-1]
+            assert row["own_function_reason"] == kept, row
+
+
 async def test_unattended_code_keeps_typed_rows_and_monitor_review(monitored, model, revit, compiling):
     doc = Drawing(revit)
     model.turns.append(reply(**APPROVE))
@@ -131,13 +164,14 @@ async def test_unattended_code_keeps_typed_rows_and_monitor_review(monitored, mo
         await unattended(client)
         card = await call(client, "code", **COLUMN_CODE, rows=COLUMNS)
         done = await call(client, "confirm", **unattended_card(card), **AUTO)
-        assert done["ok"] == len(COLUMNS) and done["monitor_reviewed"] and done["rows_typed"], done
-        assert len(doc.writes) == 1 and not doc.queries and not dry_runs(revit)
+        assert done["ok"] == len(COLUMNS) and done["review_state"] == "pending" and done["rows_typed"], done
+        assert len(doc.writes) == len(dry_runs(revit)) == 1 and not doc.queries
+        assert not (await call(client, "review_tools")).get("ran_before_review") and len(model.requests) == 1
 
 
 def test_start_pack_says_no_polling_and_one_closing_status():
     text = start_pack.TEXT
     assert "need no harness_state polling" in text and all(key in text for key in GATES)
     short = guides.catalogue["planning"].short
-    assert short[-1] == "After the last write call harness_status once with report full; nothing else."
+    assert short[-1] == "Last: one harness_status, report full; read back only unchecked tools."
     assert not any("Poll harness_state" in rule for rule in short)

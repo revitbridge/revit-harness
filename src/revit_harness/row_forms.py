@@ -4,6 +4,8 @@ import hashlib
 import json
 import re
 
+from revit_harness import repeated_storeys
+from revit_harness.cards import compact, line_json
 from revit_harness.typed_sources import LEVELS as BASE_NAMES, TOP as TOP_NAMES
 
 LEVELS = {"source": "levels", "pairs": True}
@@ -45,16 +47,16 @@ CODES = {
     "expect_required": ("expect: one {category, added or deleted or unchanged: true} per changed category on each "
                         "writing user tool call.",
                         {"tool": "my_tool", "params": {"count": 2}, "expect": [{"category": "OST_Walls", "added": 2}]}),
-    "use_source": ("rows_from from the suggested source in place of the typed rows, or typed_rows_reason with "
-                   "20 characters or more.", FORMS["rows_from"][1]),
+    "use_source": ("rows_from from the suggested source in place of the typed rows, or keep_reason with "
+                   "30 characters or more.", FORMS["rows_from"][1]),
     "use_levels": ("rows_from: the suggested table crossed with levels in place of the typed rows, or "
-                   "typed_rows_reason with 20 characters or more.",
+                   "keep_reason with 30 characters or more.",
                    {"tool": "create_wall", "rows_from": {"source": "table", "text": "x1,y1,x2,y2\n0,0,6000,0",
-                    "cross": {"source": "levels", "names": ["F2", "F3", "F4"], "pairs": True},
+                    "cross": {"source": "levels", "storeys": ["F2", "F3"], "pairs": True},
                     "map": {"start_x": "x1", "start_y": "y1", "end_x": "x2", "end_y": "y2",
                             "level_name": "level", "top_level_name": "next_level"}}}),
     "use_rows": ("one harness_call per kind of element with rows or rows_from.", FORMS["rows"][1]),
-    "use_builtin": ("harness_call with the suggested built-in and the same rows, or own_function_reason with 30 "
+    "use_builtin": ("harness_call with the suggested built-in and the same rows, or keep_reason with 30 "
                     "characters or more.", FORMS["rows"][1]),
     "no_rows": ("a source, arguments and where that match at least one row; preview: true counts them.",
                 {"tool": "create_wall", "rows_from": {"source": "grid_segments", "cross": LEVELS, "map": WALLS},
@@ -94,7 +96,7 @@ VALUE_ALIASES = ("const", "literal", "constant", "fixed")
 
 def payload(exc):
     """The field a tagged rows_from refusal concerns and what would fix it."""
-    from revit_harness.row_mapping import FieldError
+    from revit_harness.errors import FieldError
     return dict(field=exc.field, **exc.details) if isinstance(exc, FieldError) else {}
 
 
@@ -138,9 +140,12 @@ def normalize(args, normalized):
 
 # -- Task book 30 L4: the same table on one storey after another -----------------------------------
 
-PER_STOREY = ('For the same rows on every storey, add cross: {"source": "levels", "pairs": true} and map '
-              "level_name to level and top_level_name to next_level in this one call.")
+EVERY_STOREY = ('For the same rows on every storey, add cross: {"source": "levels", "pairs": true} and map '
+                "level_name to level and top_level_name to next_level in this one call.")
+PER_STOREY = "More like these: one call, listed in"
 PER_LEVEL_KEYS = 200
+ADVICE_CHARS = 173  # on the wire, unattended: the length of EVERY_STOREY there
+QUERY_CHARS = 600
 
 
 def level_role(field):
@@ -148,7 +153,7 @@ def level_role(field):
     return "base" if key in BASE_NAMES else "top" if key in TOP_NAMES else None
 
 
-def storey(args):
+def storey(args, above=None):
     """(key, source, base level) of a table written for one named storey, or None.
     The key is the call without its level values, so a second storey with the same rows matches it."""
     tool, spec, rows = args.get("tool"), args.get("rows_from"), args.get("rows")
@@ -156,38 +161,74 @@ def storey(args):
         return None
     if isinstance(spec, dict) and isinstance(spec.get("source"), str):
         forms = spec.get("map")
-        if "cross" in spec or spec["source"] == "levels" or not isinstance(forms, dict):
+        if "cross" in spec or spec.get("plus") or spec["source"] == "levels" or not isinstance(forms, dict):
             return None
-        base = {form.get("value") for field, form in forms.items()
-                if level_role(field) == "base" and isinstance(form, dict) and set(form) == {"value"}}
-        rest = {**spec, "map": {k: v for k, v in forms.items() if not level_role(k)}}
+        values = [{k: v.get("value") if isinstance(v, dict) else None for k, v in forms.items() if level_role(k)}]
+        rest = {**spec, "map": {k: level_role(k) or v for k, v in forms.items()}}
         source = spec["source"]
     elif isinstance(rows, list) and rows and all(isinstance(row, dict) for row in rows):
-        base = {row.get(field) for row in rows for field in row if level_role(field) == "base"}
-        rest = [{k: v for k, v in row.items() if not level_role(k)} for row in rows]
+        values = [{k: v for k, v in row.items() if level_role(k)} for row in rows]
+        rest = [{k: level_role(k) or v for k, v in row.items()} for row in rows]
         source = "rows"
     else:
         return None
-    if len(base) != 1 or not isinstance(level := next(iter(base)), str):
+    if any(v != values[0] for v in values):
+        return None
+    base = [v for k, v in values[0].items() if level_role(k) == "base"]
+    if not base or not isinstance(level := base[0], str) or any(v != level for v in base):
+        return None
+    if above is not None and any(v != above.get(level) for k, v in values[0].items() if level_role(k) == "top"):
         return None
     digest = hashlib.sha256(json.dumps([tool, rest], sort_keys=True, default=str).encode()).hexdigest()
     return (tool, source, digest), source, level
 
 
-def per_level_advice(seen, advised, args, *, brief=False):
-    """Advice once per tool and source when a second storey repeats the same table. Never a refusal."""
-    found = storey(args)
+def per_level_advice(seen, advised, args, *, brief=False, snapshot=None, written=None):
+    """One hint per tool and distinct table: the two storeys already written, and the form for others. Never a refusal.
+    The form lists no storey. Sent as shown it gives no_rows and writes nothing, so it cannot repeat the two.
+    Only the table's digest and its base level names are kept. snapshot: the levels this request already read.
+    written: whether this session's record still holds rows of this tool on a level.
+    brief: within ADVICE_CHARS, first without the map and then without the storeys' names."""
+    levels = sorted(snapshot.levels, key=lambda lv: (lv.elevation_mm, lv.name)) if snapshot else []
+    above = {a.name: b.name for a, b in zip(levels, levels[1:])}
+    found = storey(args, above if levels else None)
     if not found:
         return None
     key, source, level = found
+    if snapshot:
+        key = (snapshot.document.get("document_id"), *key)
+    if key in advised:
+        return None
     if key not in seen and len(seen) >= PER_LEVEL_KEYS:
         return None
-    levels = seen.setdefault(key, set())
-    levels.add(level)
-    if len(levels) < 2 or key[:2] in advised:
+    names = seen.setdefault(key, [])
+    if level in names:
         return None
-    advised.add(key[:2])
-    if brief:
-        return PER_STOREY
-    return (f"This is a second storey of the same {key[0]} table over {source}. One call with cross over "
-            "levels covers every storey. " + PER_STOREY)
+    names.append(level)
+    if written:
+        names[:] = [name for name in names if written(name)]
+    if len(names) < 2:
+        return None
+    advised.add(key)
+    # A roof beam may sit on the top level, which has no pair.
+    paired = not levels or all(n in above for n in names)
+    cross = dict(LEVELS, storeys=[]) if paired else dict(source="levels", names=[])
+    sent = f"{names[0]}, {names[1]} written. {PER_STOREY}"
+    fields = args["rows"][0] if source == "rows" else args["rows_from"]["map"]
+    mapping = {k: "level" if role == "base" else "next_level" for k in fields if (role := level_role(k))}
+    if not brief and source == "rows" and levels and len(args["rows"]) <= 40:
+        # The digests match, so this call's rows stand for both storeys. No other storey's rows are in the query.
+        pair = [{**row, **{k: n if v == "level" else above.get(n) for k, v in mapping.items()}}
+                for n in names for row in args["rows"]]
+        facts = [dict(level=lv.name, elevation=lv.elevation_mm,
+                      level_number=repeated_storeys.level_number(lv.name)) for lv in levels]
+        found = repeated_storeys.propose(pair, facts)
+        if found:
+            query = {**found[0], "cross": {k: [] if k in ("storeys", "names") else v
+                                           for k, v in found[0]["cross"].items()}}
+            if len(query := compact(query)) <= QUERY_CHARS:
+                return f"{sent} cross: rows_from {query}."
+    form = f"cross {compact(cross)}."
+    maps = " Map " + ", ".join(f"{k}: {v}" for k, v in mapping.items()) + "."
+    choices = (f"{sent} {form}{maps}", f"{sent} {form}", f"Two storeys written. {PER_STOREY} {form}")
+    return next((c for c in choices if not brief or len(line_json(c)) - 2 <= ADVICE_CHARS), choices[-1])

@@ -7,7 +7,7 @@ import pytest
 from revit_harness import model_summary
 from tests.test_autonomy import AUTO, unattended, unattended_card
 from tests.test_built import Project, WALLS
-from tests.test_element_rows import GRIDS, ROWS
+from tests.test_element_rows import GRIDS, LEVEL, ROWS
 from tests.test_grants_and_review import accepting
 from tests.test_helpers import compile_standins
 from tests.test_mcp_server import anyio_backend, connect, server, status_entries
@@ -234,3 +234,12 @@ async def test_reads_after_the_last_write_are_answered_by_the_summary(server, re
         revit.outside_edit(modified=[41])
         assert (await call(client, "code", code=listing, **probe))["rolled_back"]
         assert len(dry_runs(revit)) == before + 3
+        # The levels ran no check beyond IsCreated, so a read of them runs. Memory still answers for the walls.
+        doc.category = "OST_Levels"
+        made = await call(client, "code", **LEVEL)
+        assert made["ok"] == 1 and (await call(client, "status"))["summary"]
+        assert (await call(client, "code", code=listing, **probe))["notice"] == "in_summary"
+        levels = "return new FilteredElementCollector(document).OfClass(typeof(Level)).Select(l => l.Name).ToList();"
+        by_id = f"return document.GetElement(new ElementId({made['ids'][0]}L)).Name;"
+        for code in (levels, by_id):
+            assert (await call(client, "code", code=code, **probe))["rolled_back"]

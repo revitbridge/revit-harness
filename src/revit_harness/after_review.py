@@ -5,11 +5,13 @@ from collections import Counter
 from dataclasses import dataclass, field
 from statistics import median
 
+from revit_bridge.capabilities.store import SolidifiedTool
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness import element_rows, generalize, generalize_checks, helpers, loop_results, monitor, ports, template_review, written_code
+from revit_harness import ablation
+from revit_harness import element_rows, generalize, generalize_checks, helpers, loop_results, monitor, ports, rules, template_review, written_code
 from revit_harness.call_timing import Activity
-from revit_harness.cards import CodeSpec, careful_code
+from revit_harness.cards import CodeSpec, careful_code, unattended_code
 from revit_harness.code_checks import change_counts, expected_counts
 from revit_harness.document_changes import DocumentHeader, append_batch_record, document_state
 from revit_harness.errors import ApiError
@@ -40,6 +42,7 @@ class History:
     disputed: set = field(default_factory=set)
     problems: list = field(default_factory=list)
     review_ms: list[int] = field(default_factory=list)
+    functions: dict = field(default_factory=dict)  # row function identity -> its approving review
 
     def threshold(self):
         return median(self.review_ms) / 3000 if len(self.review_ms) >= 3 else 5
@@ -98,6 +101,18 @@ def source_for(spec, tool):
     return helpers.Source(body, helpers.pinned(getattr(pack, "uses", {}))), [], None
 
 
+def table_reason(plan):
+    """Why a row table keeps the review before its run. The rows' own checks need no expect."""
+    if plan["builtin"] or not plan["publish"]:
+        return "installed_tool"
+    if plan["calls"] or plan.get("siblings"):
+        return "batch"
+    if plan["derived"]:
+        return "derived_values"
+    if len(plan["programs"]) != 1:
+        return "several_programs"  # the counts of a second program depend on the first
+
+
 def qualify(spec, tool):
     source, values, reason = source_for(spec, tool)
     if reason:
@@ -137,6 +152,8 @@ def same_document(reply, payload, document):
 
 async def check_table(host, spec, measured):
     box = host.asking.get()
+    if ablation.skipped("no-tables", "measured_table_limit"):
+        return
     box["row_measurement"] = False
     if isinstance(measured, str):
         return
@@ -154,18 +171,18 @@ async def check_table(host, spec, measured):
     if spec.single_body:
         ignored.update(element_rows.NOT_ROWABLE)
     for name, count in categories.items():
-        if name not in ignored and type(count) is int and count >= 5:
+        if name not in ignored and type(count) is int and count >= 5 and rules.refuses("use_rows", unattended_code.get()):
             raise await asyncio.to_thread(element_rows.use_rows, ports.current().revit, name, count)
     if all(type(n) is int and n >= 0 for n in categories.values()) and sum(categories.values()) == total:
         box["row_measurement"] = True
 
 
-def measured_reason(reply, expected, document, *, preparing=False):
+def measured_reason(reply, expected, document, *, preparing=False, internal=False):
     counts = change_counts(reply.get("changes"))
     for field in ("deleted", "modified"):
         if counts[field] is None:
             return "unknown_counts"
-        if field == "deleted" and counts[field] and not preparing:
+        if field == "deleted" and counts[field] and not (preparing or internal):
             return field
     if counts["added"] is None:
         return "unknown_counts"
@@ -219,8 +236,23 @@ def measured_reason(reply, expected, document, *, preparing=False):
 
 
 async def measured_callback(spec, code, expected):
+    if elements := getattr(spec, "elements", None):
+        # The exact program the write sends. Its row checks replace the expected counts.
+        return callback(elements["programs"][0][0], expected=spec.snapshot_document_id, elements=True)
     queries = [await count_query(spec, cfg) for cfg in expected]
     return callback(code, expected=spec.snapshot_document_id, counts=queries, non_model=True)
+
+
+async def only_internal(state, header, spec, reply):
+    """Whether a table's dry run deleted only elements that nothing_removed would call internal."""
+    changes = reply.get("changes")
+    deleted = changes.get("deleted") if isinstance(changes, dict) else None
+    ids = deleted.get("ids") if isinstance(deleted, dict) else None
+    if not getattr(spec, "elements", None) or not isinstance(ids, list) or not ids or len(ids) != deleted.get("count"):
+        return False
+    bound = ports.current()
+    marks = await state.marks.before(await bound.revit.client(), header, bound.writes)
+    return all(type(key) is int and marks.internal(key) for key in ids)
 
 
 async def measure(host, state, spec, tool, candidate):
@@ -242,7 +274,8 @@ async def measure(host, state, spec, tool, candidate):
     if isinstance(measured, str):
         return measured
     reply, elapsed = measured
-    reason = measured_reason(reply, expected, spec.snapshot_document_id)
+    reason = measured_reason(reply, expected, spec.snapshot_document_id,
+                             internal=await only_internal(state, header, spec, reply))
     if reason:
         return reason
     if not 0 <= elapsed < threshold:
@@ -255,7 +288,7 @@ async def require_table(host, state, spec):
     if (not host.chat_approval or state.mode.name != "ask" or not isinstance(spec, CodeSpec)
             or spec.elements or "row_measurement" in host.asking.get()):
         return
-    if not (spec.run_once or spec.replacement):
+    if not (spec.run_once or spec.replacement) or ablation.skipped("no-tables", "table_dry_run"):
         return
     run = ports.code_prober(ports.current().revit)
     source = spec.source()
@@ -319,7 +352,16 @@ class Deferred:
         self.host, self.state, self.mode = host, state, state.mode
         self.tool, self.keys, self.stamp = tool, {key, tool}, getattr(spec, "published", None)
         self.run_once = isinstance(spec, CodeSpec) and spec.run_once
-        self.revocations = state.template_revocations[tool]
+        # A new row function. Its publication waits here for the verdict.
+        self.elements = getattr(spec, "elements", None)
+        self.save = spec.save if self.elements else None
+        self.publish = self.file_sha256 = None
+        self.saved = self.shared = False
+        self.earlier = None
+        if self.elements:
+            self.tool = spec.save.name
+            self.keys.add(self.tool)
+        self.revocations = state.template_revocations[self.tool]
         self.brief, self.options = brief, options
         self.rejection_keys = rejection_keys
         self.measured = measured
@@ -343,12 +385,57 @@ class Deferred:
                 history.disputed.add((self.tool, self.stamp.file_sha256))
             self.state.revoke_template(self.tool)
             self.host.revoke_approval(self.tool)  # a rejection or run_differs_from_dry_run (task book 29 K6)
+        elif self.elements:
+            if (self.file_sha256 and self.evidence and self.mode is self.state.mode
+                    and self.revocations == self.state.template_revocations[self.tool]
+                    and self.keys.isdisjoint(history.blocked)):
+                evidence = self.state.element_approvals.setdefault(self.elements["identity"], self.evidence)
+                self.host.approve_tool(self.tool, evidence, self.file_sha256)
         elif (self.proven and self.success and self.evidence and self.mode is self.state.mode
               and self.revocations == self.state.template_revocations[self.tool]
               and self.keys.isdisjoint(history.blocked)):
             approval = template_review.Approval(self.stamp, self.evidence)
             self.state.templates.setdefault(self.tool, approval)
             self.host.approve_tool(self.tool, self.evidence, self.stamp.file_sha256 if self.stamp else None)
+
+    def hold(self, publish):
+        """Keep a new row function under its name, unsaved, until the monitor approves it."""
+        self.publish = publish
+        earlier = self.state.held.get(self.tool)
+        if earlier and earlier.elements["identity"] == self.elements["identity"]:
+            self.earlier = earlier
+        self.state.held[self.tool] = self
+
+    def preview(self):
+        saved = self.save
+        tool = SolidifiedTool(saved.name, saved.name, saved.description, saved.code_template, saved.parameters)
+        tool.uses, tool.saving = saved.uses, True
+        return tool
+
+    async def save_function(self):
+        if not self.publish or self.mismatch or not self.keys.isdisjoint(self.state.after.blocked):
+            return
+        try:
+            self.file_sha256 = await asyncio.to_thread(self.publish)
+            self.saved = True
+        except (OSError, ValueError) as exc:
+            self.state.add_notice(self.host.redactor.clean_text(f"{self.tool} was approved but not saved: {exc}"))
+
+    def unhold(self):
+        if self.state.held.get(self.tool) is self:
+            del self.state.held[self.tool]
+
+    def unneeded(self, row):
+        """A table that changed nothing is reported as it is. Its code has nothing to review or to save."""
+        self.finished = True
+        self.unhold()
+        fields = dict(monitor="after", review_state="not_reviewed",
+                      monitor_reason="The run changed nothing, so its code was not sent for review.")
+        row.update(fields)
+        if self.mismatch:
+            self.mismatch.update(review_state="not_reviewed")
+        if self.state.board:
+            self.state.board.touch(self.tool, review="unreviewed")
 
     def start(self, row, receipt):
         self.row = row
@@ -388,6 +475,10 @@ class Deferred:
                                               evidence_id=self.evidence, changes=row["changes"],
                                               dry_run_changes=self.measured), reason)
             self.apply()
+        if self.elements and (receipt.get("rolled_back") is True or receipt.get("refused") is True
+                              or row["changes"] == dict(added=0, modified=0, deleted=0)):
+            self.unneeded(row)
+            return
         self.host.after_count += 1
         self.state.after.runs += 1
         if self.state.closing:
@@ -417,21 +508,25 @@ class Deferred:
             detail["notices"] = self.brief["notices"]
         if doc := self.row.get("document_id"):
             detail["document_id"] = doc
+        if self.elements:
+            detail["next"] = f"The function {self.tool} was not saved. " + DECISION
         if self.ids_source == "result":
-            detail["next"] = "Only IDs returned by the tool are available. Verify them in Revit. " + DECISION
+            detail["next"] = "Only IDs returned by the tool are available. Verify them in Revit. " + detail["next"]
         detail.setdefault("grounds", None)
         detail = self.host.redactor.clean(detail)
         self.state.after.problems.append(detail)
         ground = detail["grounds"] or detail["review_state"]
         notice = f"{self.tool} run {self.evidence or self.row['time']} ran before review ({ground}). See ran_before_review."
-        self.state.background_notice = " ".join(filter(None, (self.state.background_notice, notice)))
+        self.state.add_notice(notice)
         return detail
 
     def finish(self, review, cause):
         self.finished = True
-        if review is not None:
+        if review is not None and not self.shared:
             self.state.builtin_since_review = 0
         self.approved = review is not None and review.verdict == "approve"
+        if self.approved and self.elements:
+            self.state.after.functions[self.elements["identity"]] = review
         if self.approved:
             status = "approved"
         elif review:
@@ -444,7 +539,11 @@ class Deferred:
         else:
             status = "failed" if cause == "failed" else "unavailable"
         if self.state.board and not self.run_once:
-            self.state.board.touch(self.tool, review=status if status in ("approved", "rejected") else "unreviewed")
+            ended = {}
+            if self.state.held.get(self.tool) is self:
+                ended["state"] = "ready" if self.saved else "rejected" if status == "rejected" else "failed"
+            self.state.board.touch(self.tool, review=status if status in ("approved", "rejected") else "unreviewed", **ended)
+        self.unhold()
         reason = review.reason if review else f"The monitor did not complete this review ({cause})."
         fields = dict(monitor="after", review_state=status, monitor_reason=reason,
                       monitor_notes=review.notes if review else [], evidence_id=self.evidence)
@@ -497,12 +596,20 @@ class Deferred:
             async with host.h.bound():
                 try:
                     await ready.wait()
-                    async with host.monitor_slots.slot(save=True):
-                        review, cause = await monitor.ask("review", self.brief, kind="after_review", **self.options)
+                    if self.earlier:
+                        await asyncio.wait([self.earlier.task])
+                    if self.elements and (known := self.state.after.functions.get(self.elements["identity"])):
+                        # An earlier run's review covered this same function. No model was asked again.
+                        review, cause, self.shared = known, None, True
+                    else:
+                        async with host.monitor_slots.slot(save=True):
+                            review, cause = await monitor.ask("review", self.brief, kind="after_review", **self.options)
                 except asyncio.CancelledError:
                     review, cause = None, "cancelled"
                 except Exception:
                     review, cause = None, "failed"
+                if review and review.verdict == "approve" and not self.finished:
+                    await self.save_function()
                 if not self.finished:
                     self.finish(review, cause)
                 await asyncio.shield(self.record_task)

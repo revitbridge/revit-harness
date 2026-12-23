@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from revit_harness import builtin_rows, element_source as source
+from revit_harness import builtin_rows, element_source as source, written_elements
 from tests.test_element_rows import Rows
 from tests.test_element_source import PRELUDE
 from tests.test_grants_and_review import accepting
@@ -50,8 +50,10 @@ async def test_column_function_gets_the_builtin_with_a_filled_call(server, revit
             dict(x=6000, y=0, level_name="L1", top_level_name="L2", type_name=TYPE,
                  set=dict(material, STRUCTURAL_MATERIAL_PARAM={"material": "C40"}))])
         assert result["set"] == {"STRUCTURAL_MATERIAL_PARAM": {"material": "<material>"}, "Mark": "C"}
-        assert "own_function_reason" in result["next"] and not result.get("missing")
+        assert "create_structural_column cannot" in result["next"] and "keep_reason (30+" in result["next"] and not result.get("missing")
         assert not doc.writes and not model.requests
+        own = await call(client, "code", **COLUMN, keep_reason="Each column needs its own rebar cage.")
+        assert own.get("code") != "use_builtin", own
         # The filled call runs as it is.
         doc.category = "OST_StructuralColumns"
         done = await call(client, "call", **result["call"])
@@ -151,6 +153,12 @@ def test_harness_row_tools_on_standins(tmp_path):
     calls, programs = [], []
     for i, (name, rows, checks) in enumerate(ENSURE_CASES):
         body = callback(source.program(builtin_rows.HARNESS[name].method, rows), elements=True)
+        if name == "ensure_material" and len(rows) > 1:
+            # Rows this session wrote earlier are left out; the others keep their index.
+            left = callback(written_elements.skip_rows(source.program(builtin_rows.HARNESS[name].method, rows), {0, 3}), elements=True)
+            calls.append("{\n" + setup.replace("Runner.Execute", "RunnerSkip.Execute").replace("// CHECKS", (
+                'Expect(created.Single().Name == "Steel" && failed.Single().StartsWith("1:exists:"), "skipped");')) + "}")
+            programs.append(runner.replace("class Runner", "class RunnerSkip").replace("// BODY", left))
         calls.append("{\n" + setup.replace("Runner.Execute", f"Runner{i}.Execute").replace("// CHECKS", checks) + "}")
         programs.append(runner.replace("class Runner", f"class Runner{i}").replace("// BODY", body))
     compile_standins(tmp_path, PRELUDE + "\n".join(calls + programs) + types)
