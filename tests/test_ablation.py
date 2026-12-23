@@ -1,12 +1,15 @@
 """Experiment runs use the same bridge, monitor and in-memory MCP clients as the controls."""
+import hashlib
 import json
 import re
+from pathlib import Path
 
 import pytest
 
 from pydantic import ValidationError
 
 from revit_harness import ablation, api_hints, cli, mcp_server, row_forms, rules
+from tests.fake_model import text_turn
 from tests.test_api_hints import compiler, diagnostic
 from tests.test_autonomy import AUTO, unattended, unattended_card
 from tests.test_builtin_rows import COLUMN
@@ -122,6 +125,35 @@ async def test_table_visibility_and_calls(monitored, model, revit, tmp_path, mon
         else:
             await call(client, "confirm", **unattended_card(result), **AUTO)
             assert len(doc.writes) == 1
+
+
+@pytest.mark.parametrize("route", [{}, {"no_chat_approval": True}, {"route": "delegate"}], ids=["chat", "optout", "delegate"])
+async def test_without_a_switch_the_protocol_keeps_its_040_bytes(monitored, monkeypatch, request, route):
+    """Instructions, descriptions, input and output schemas. An intended change updates this file with its source."""
+    monkeypatch.delenv(ENV, raising=False)
+    released = json.loads(Path(__file__).with_name("mcp_chat_protocol_040.json").read_text(encoding="utf-8"))
+    async with connect(monitored(**route)) as client:
+        listed = dict(instructions=(await client.initialize()).instructions,
+                      tools=[t.model_dump(mode="json") for t in (await client.list_tools()).tools])
+    if not route:
+        assert listed["instructions"] == released["instructions"]
+        assert {t["name"]: {k: t[k] for k in ("description", "input_schema")} for t in listed["tools"]} == released["tools"]
+    digest = hashlib.sha256(json.dumps(listed).encode()).hexdigest()
+    assert digest == released["sha256"][request.node.callspec.id]
+
+
+async def test_table_fields_leave_the_input_schema(monitored, monkeypatch):
+    monkeypatch.setenv(ENV, "no-tables")
+    released = json.loads(Path(__file__).with_name("mcp_chat_protocol_040.json").read_text(encoding="utf-8"))["tools"]
+    async with connect(monitored()) as client:
+        schemas = {t.name: t.input_schema for t in (await client.list_tools()).tools}
+    fields = {"rows", "rows_from", "preview", "count_by", "rows_ticket", "typed_rows_reason", "keep_reason"}
+    gone = {"harness_call": fields, "harness_code": fields | {"verify", "own_function_reason"}}
+    for name, schema in schemas.items():
+        assert released[name]["input_schema"]["properties"].keys() - schema["properties"].keys() == gone.get(name, set())
+        assert not re.search(r"rows_from|[Ww]ith rows", json.dumps(schema)), name
+    assert "sources" not in schemas["harness_tools"]["properties"]["kind"]["enum"]
+    assert "Every parameter needs a default" in schemas["harness_code"]["properties"]["parameters"]["description"]
 
 
 @pytest.mark.parametrize("off", [False, True])
@@ -363,6 +395,42 @@ async def test_personal_approval_still_requires_table_review(monitored, revit, m
         assert done["state"] == "done" and done["monitor_reviewed"], done
         blocked = await call(client, "call", tool="create_wall", rows=ROWS[2:3])
         assert blocked["code"] == "monitor_rejected" and len(doc.writes) == 1, blocked
+
+
+@pytest.mark.parametrize("route", ["form", "chat", "blocked"])
+async def test_accepted_table_with_an_open_question_reaches_one_outcome(monitored, revit, model, monkeypatch, route):
+    """A designer's approval and the monitor's answer come in different calls. Neither may undo the other."""
+    monkeypatch.setenv(ENV, "no-row-checks")
+    doc = Rows(revit)
+    doc.category = "OST_Levels"
+    deleting = dict(LEVEL, code="document.Delete(new ElementId((long)height));\n" + LEVEL["code"],
+                    own_function_reason="It also removes the marked level, which no built-in does.")
+    if route == "blocked":  # unattended without a verdict, then the designer takes over
+        model.turns.extend([text_turn("no verdict")] * 2)
+    model.turns.extend([reply(**ASK)] * 6)
+    chat, once = route == "chat", dict(designer_decision="once", designer_reply="Yes")
+    codes = []
+    async with connect(monitored(), *([] if chat else [accepting([])])) as client:
+        if route == "blocked":
+            mode = await unattended(client)
+            card = await call(client, "code", **deleting)
+            held = await call(client, "confirm", **card_ids(card), **AUTO)
+            assert held["code"] == "monitor_unavailable", held
+            await call(client, "mode", mode_ticket=mode["mode_ticket"], mode="ask", designer_reply="Ask me")
+            result = await call(client, "confirm", **card_ids(card))
+        else:
+            result = await call(client, "code", **deleting)
+        while result["state"] == "card" and len(codes) < 8:
+            codes.append(result["code"])
+            args = (dict(monitor_answer="The task marks it.") if codes[-1] == "monitor_question" else
+                    once if codes[-1] == "ask_in_chat" else {})
+            assert not doc.writes
+            result = await call(client, "confirm", **card_ids(result), **args)
+        assert codes == (["ask_in_chat", "monitor_question", "ask_in_chat", "autonomy_unavailable", "ask_in_chat"] if chat
+                         else ["monitor_question", "autonomy_unavailable"])
+        # The monitor left its question to the designer, whose next approval runs the card once without a third request.
+        assert result["state"] == "done" and len(doc.writes) == 1 and not result.get("monitor_reviewed"), result
+        assert len(model.requests) == (4 if route == "blocked" else 2)
 
 
 async def test_saved_row_function_never_reuses_review(monitored, revit, model, monkeypatch):

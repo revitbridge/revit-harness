@@ -1,4 +1,5 @@
 """MCP card reviews with a scripted monitor and the private Revit fake."""
+import json
 from dataclasses import replace
 from datetime import datetime
 
@@ -204,9 +205,10 @@ async def test_autonomy_question_keeps_ticket_and_records_notes(monitored, model
 
 
 @pytest.mark.parametrize("case", ["second", "allowance", "wide_grant"])
-async def test_open_question_never_releases_a_high_risk_card(monitored, model, level_counts, revit, case):
+async def test_open_question_never_releases_a_high_risk_card(monitored, model, level_counts, revit, tmp_path, case):
     """Deleting code whose question stays open does not run. The low-risk cards above still do."""
-    host = monitored()
+    trace = tmp_path / "trace.jsonl"
+    host = monitored(trace=trace)
     question = QUESTION + " " + "Which levels are marked? " * 20
     asks = 6 if case == "allowance" else 2
     model.turns.extend([reply(**dict(ASK, question=question))] * asks)
@@ -233,6 +235,10 @@ async def test_open_question_never_releases_a_high_risk_card(monitored, model, l
         assert held["code"] == "autonomy_unavailable" and held["monitor_question"] == question.strip(), held
         assert not ran(revit) and not identities() and not host.granted_runs
         assert "designer's own decision" in held["next"] if grant else "final report" in held["next"], held["next"]
+        stats = (await call(client, "status"))["monitor"]
+        assert (stats["calls"], stats["questions"], stats["undecided"], stats["approvals"]) == (asks, asks - 1, 1, 0)
+        rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        assert [r["outcome"] for r in rows if "outcome" in r] == ["ask"] * (asks - 1) + ["undecided"]
         if grant:  # The designer can still decide the card, once and in person.
             await call(client, "confirm", **card_ids(held))
             assert len(forms) == 1 and len(model.requests) == asks and identities() == ["designer:mcp"]

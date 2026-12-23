@@ -279,13 +279,16 @@ class CallTrace(ports.MemoryCallLog):
         with self._record_lock:
             rows = [row for row in self.rows if row["role"] == "monitor"]
         times = [row["ms"] for row in rows]
+        undecided = sum(r.get("outcome") == "undecided" for r in rows)
         return {"calls": len(rows), "approvals": sum(r.get("outcome") == "approve" for r in rows),
                 "questions": sum(r.get("outcome") == "ask" for r in rows),
                 "rejections": sum(r.get("outcome") == "reject" for r in rows),
                 "timeouts": sum(r.get("outcome") == "timeout" for r in rows),
                 "reasks": sum(r.get("attempt") == 2 for r in rows),
                 "trimmed": 0,  # Retained for clients of the original status schema.
-                "median_ms": median(times) if times else 0, "max_ms": max(times, default=0)}
+                "median_ms": median(times) if times else 0, "max_ms": max(times, default=0),
+                # Only when it happened, so that every other status keeps its bytes.
+                **({"undecided": undecided} if undecided else {})}
 
     def record_ablation(self, rows):
         if self.path:

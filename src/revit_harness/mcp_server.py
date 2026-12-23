@@ -1321,6 +1321,10 @@ class RowCode(ChatRun, RowInput):
                                                           min_length=builtin_rows.REASON_MIN)] | None = None
 
 
+# Accepted only with rows or rows_from, or ignored without them.
+ROW_FIELDS = (*RowInput.model_fields, "verify", "own_function_reason")
+
+
 class Tools(Arguments):
     """List the installed tools with their declared parameters, to choose one for harness_call or to fill
     considered for harness_code. No model is asked, Revit is not contacted and nothing is written."""
@@ -1800,7 +1804,7 @@ IGNORED_FIELDS = {
 }
 
 
-def input_contract(model, schema, *, frozen, chat):
+def input_contract(model, schema, *, frozen, chat, tables=True):
     """Describe the wire format, including normalization before strict validation.
     Keep the legacy direct opt-out catalogue byte-compatible."""
     fields = schema["properties"]
@@ -1895,6 +1899,7 @@ def input_contract(model, schema, *, frozen, chat):
                 "string. " + written_code.UNIT_HELP + " " + ASCII_RULE + " " + VALUE_LIMITS))
         if chat:
             fields["parameters"]["items"]["required"] = ["name"]
+        if chat and tables:
             fields["parameters"]["description"] = fields["parameters"]["description"].replace(
                 "Every parameter needs a default for this run.", "With rows give camelCase names and types. Defaults are optional.")
             fields["name"]["description"] = fields["name"]["description"].replace(
@@ -2782,6 +2787,7 @@ class MCPHost:
 
     async def list_tools(self, ctx, params):
         adapter = self.client_adapter(ctx)
+        tables_on = "no-tables" not in self.ablation
         tools = []
         for name, model in self.inputs.items():
             # One flat object: clients that turn the schema into their own tool declaration
@@ -2833,8 +2839,8 @@ class MCPHost:
                 if not shapes:
                     del schema["$defs"]
             frozen = self.route == "direct" and not self.helper_hints
-            input_contract(model, schema, frozen=frozen, chat=self.chat_approval)
-            if self.chat_approval and model is Tools:
+            input_contract(model, schema, frozen=frozen, chat=self.chat_approval, tables=tables_on)
+            if self.chat_approval and model is Tools and tables_on:
                 schema["properties"]["kind"]["enum"].append("sources")
                 schema["properties"]["kind"]["description"] += " List sources for rows_from. Use names for examples."
             description = " ".join(schema.pop("description").split())
@@ -3184,6 +3190,9 @@ class MCPHost:
                         schema["properties"]["own_function_reason"] = {
                             "type": "string", "minLength": builtin_rows.REASON_MIN,
                             "description": "Why a built-in creating tool cannot take these rows (after use_builtin)."}
+                    if not tables_on:
+                        for key in ROW_FIELDS:
+                            schema["properties"].pop(key, None)
                 scheduling = CodeSchedule if model is Code else Schedule
                 schema["properties"].update(scheduling.model_json_schema()["properties"])
                 if model in (Code, Call):
@@ -6963,10 +6972,17 @@ class MCPHost:
             return await self.prompt(spec, pack, structured)
         if result is None or isinstance(result, Approved):
             box = self.asking.get()
-            if getattr(spec, "elements", None) and ablation.on("no-row-checks") and not box.get("monitor_approved"):
-                # Personal approval covers the designer decision only. Still require the monitor.
+            unreviewed = (getattr(spec, "elements", None) and ablation.on("no-row-checks")
+                          and not box.get("monitor_approved"))
+            if unreviewed:
                 sid = self.session_argument() or box["card_session"]
                 proposal, _ = self.service.review_context(sid)
+                # The monitor reviewed this card and left its question to the designer, who has now decided.
+                # Another review would only ask again.
+                unreviewed = not (proposal.monitor_undecided and proposal.autonomy_blocked
+                                  and self.rejection_key(spec) not in state.rejections)
+            if unreviewed:
+                # Personal approval covers the designer decision only. Still require the monitor.
                 scope = await self.wide_scope(self.context.get(), 1)
                 answer, cause = await self.review_in_order(spec, spec.elements["name"], ELEMENT_WHY,
                                                           sid, structured, scope=scope)
@@ -7188,6 +7204,8 @@ class MCPHost:
             if box.get("answering"):
                 return "grant_budget"
         answering = box.get("answering")
+        # Here a personal approval comes before the review, so an answer must outlast the next approval prompt.
+        keep_answer = bool(answering and rows and ablation.on("no-row-checks"))
         if exchange and (cached := state.rejections.get(self.rejection_key(spec))):
             proposal.monitor_question = None
             proposal.monitor_rejection = box["monitor_rejection"] = cached.reason
@@ -7284,6 +7302,8 @@ class MCPHost:
                 if entry := self.chat_reply(spec, tool, text, self.chat_grant and grantable_all):
                     box["chat_approved"] = entry
                     return Approved(CHAT_IDENTITY)
+                if keep_answer:
+                    exchange.answer = origin.monitor_answer
                 return question()
             return NOT_SHOWN if state.unshown else "client_cannot_ask"
 
@@ -7338,7 +7358,7 @@ class MCPHost:
             proposal.monitor_rejection = box["monitor_rejection"] = cached.reason
             box["grounds"] = cached.grounds
             return MONITOR_REJECTED
-        if answering and (stale or wide != exchange.scope or not careful):
+        if answering and (stale and not keep_answer or wide != exchange.scope or not careful):
             proposal.monitor_question = None
             return "grant_budget"
         if not stale and wide == "autonomy":
