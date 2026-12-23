@@ -1441,6 +1441,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Both include process-wide `monitor` statistics for all attempts
   (`calls`, `approvals`, `rejections`, `questions`, `timeouts`, automatic `reasks`,
   `trimmed`, `median_ms`, `max_ms`, `skipped`, `builtin`, `tool_approved`, `after` and `after_rejected`).
+  Add `undecided` only when a high-risk question stayed open.
   Report `enabled`, `disabled_because` when off, the number of runs before
   review (`after`) and counts by `review_first_because` for this connection
   in `harness_status.run_first`.

@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
+### Fixed
+
+- Under `REVIT_HARNESS_ABLATION=no-row-checks`, a table that the designer approved no longer alternates between
+  `monitor_question` and `grant_budget` (or `ask_in_chat` in chat). The answer to the monitor is kept while the
+  designer is asked again. A high-risk card whose question stayed open runs on the designer's next approval
+  without another review, as it does without the switch.
+- `harness_status.monitor` counts a high-risk card's question that stayed open as `undecided`. The key appears
+  only when there is one. The trace already wrote this `outcome`, but no counter included it.
+- Under `REVIT_HARNESS_ABLATION=no-tables`, the input schemas no longer list `rows`, `rows_from` and the fields
+  that work only with them, nor `kind: sources`. Sending `rows` or `rows_from` is still refused.
+
 ## [0.4.0] - 2026-12-23
 
 ### Changed
